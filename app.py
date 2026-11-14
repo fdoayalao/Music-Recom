@@ -666,7 +666,7 @@ elif page == "Diario":
                             if "RECONEXIÓN" in clean_badge: badge_color = "#c084fc"
                             elif "LADO B" in clean_badge: badge_color = "#f59e0b"
                             elif "PUNTO CIEGO" in clean_badge: badge_color = "#10b981"
-                            elif "CURADURÍA" in clean_badge or "UNIVERSAL" in clean_badge: badge_color = "#ec4899"
+                            elif any(k in clean_badge for k in ["EXPLORADOR", "UNIVERSAL", "CURADURÍA"]): badge_color = "#ec4899"
                             
                             badge_html = f'<div style="display:inline-block; background-color:{badge_color}12; color:{badge_color}; border: 1px solid {badge_color}40; padding: 2px 8px; border-radius: 4px; font-size: 0.65rem; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 8px;">{clean_badge}</div>'
                     
@@ -864,13 +864,13 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
             
             with col_in2:
                 motor_options = {
-                    "Curador Universal": "Universal",
+                    "Explorador Universal": "Universal",
                     "Red Last.fm": "Last.fm",
                     "Nicho Crítico (RYM)": "RYM",
                     "Créditos y Estudio (Discogs)": "Discogs"
                 }
                 motor_help = (
-                    "Curador Universal: Análisis sonoro integral (groove, producción, texturas, dinámicas vocales e influencias) sintetizando lo mejor de todos los enfoques.\n\n"
+                    "Explorador Universal: Análisis sonoro integral (groove, producción, texturas, dinámicas vocales e influencias) sintetizando lo mejor de todos los enfoques.\n\n"
                     "Red Last.fm: Conexiones de audiencia y escena musical mediante su API oficial.\n\n"
                     "Nicho Crítico (RYM): Enfoque en joyas de nicho y aclamación crítica de microgéneros underground.\n\n"
                     "Créditos y Estudio (Discogs): Recomendaciones por producción de estudio, ingenieros de sonido, músicos de sesión o sellos discográficos."
@@ -1092,9 +1092,9 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
             
             with col_hdr_left:
                 if cur_seed:
-                    st.markdown(f"### Selección Curada ({len(recs)})\n<div style='color: var(--text-sec); font-size: 0.88rem; margin-top: -6px;'>Para: <b>{cur_seed}</b> · Motor: <b>{motor}</b></div>", unsafe_allow_html=True)
+                    st.markdown(f"### Descubrimientos ({len(recs)})\n<div style='color: var(--text-sec); font-size: 0.88rem; margin-top: -6px;'>Para: <b>{cur_seed}</b> · Motor: <b>{motor}</b></div>", unsafe_allow_html=True)
                 else:
-                    st.markdown(f"### Selección Curada ({len(recs)})\n<div style='color: var(--text-sec); font-size: 0.88rem; margin-top: -6px;'>Motor: <b>{motor}</b></div>", unsafe_allow_html=True)
+                    st.markdown(f"### Descubrimientos ({len(recs)})\n<div style='color: var(--text-sec); font-size: 0.88rem; margin-top: -6px;'>Motor: <b>{motor}</b></div>", unsafe_allow_html=True)
                     
             with col_hdr_right:
                 if create_spotify_playlist:
@@ -1137,7 +1137,7 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                         if "RECONEXIÓN" in clean_badge: badge_color = "#c084fc"
                         elif "LADO B" in clean_badge: badge_color = "#f59e0b"
                         elif "PUNTO CIEGO" in clean_badge: badge_color = "#10b981"
-                        elif "CURADURÍA" in clean_badge or "UNIVERSAL" in clean_badge: badge_color = "#ec4899"
+                        elif any(k in clean_badge for k in ["EXPLORADOR", "UNIVERSAL", "CURADURÍA"]): badge_color = "#ec4899"
                         
                         badge_html = f'<div style="display:inline-block; background-color:{badge_color}12; color:{badge_color}; border: 1px solid {badge_color}40; padding: 2px 8px; border-radius: 4px; font-size: 0.65rem; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 8px;">{clean_badge}</div>'
                 
