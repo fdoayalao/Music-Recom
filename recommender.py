@@ -308,7 +308,14 @@ def get_lastfm_single_seed_candidates(seed_artist, api_key, blocked_set, limit=5
 def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, **kwargs):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        raise ValueError("No Gemini API key found. Please add GEMINI_API_KEY to your .env file.")
+        try:
+            import streamlit as st
+            if hasattr(st, 'secrets'):
+                api_key = st.secrets.get("GEMINI_API_KEY")
+        except Exception:
+            pass
+    if not api_key:
+        raise ValueError("No Gemini API key found. Please add GEMINI_API_KEY to your .env file or Secrets.")
         
     genai.configure(api_key=api_key)
     models_to_try = [
@@ -367,6 +374,13 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
     # Lista corta de referencia para evitar repeticiones recientes en el prompt
     recent_blocked_str = ", ".join(artistas_guardados[-35:]) if artistas_guardados else "Ninguno"
 
+    sonic_architecture_rule = """
+    PRINCIPIO RECTOR — ARQUITECTURA SONORA POR ENCIMA DE ETIQUETAS SUPERFICIALES:
+    - Prioriza SIEMPRE la arquitectura sonora real: producción de estudio, armonía, instrumentación, groove, arreglos, texturas tímbricas y estética de mezcla.
+    - No te dejes engañar por etiquetas geográficas, comerciales o de nacionalidad de Last.fm (por ejemplo, agrupar a un artista pop/bolero de producción sofisticada con música folclórica o regional solo por compartir país o idioma). Si un artista destaca por su sofisticación musical (ej. sophisti-pop, West Coast AOR, city pop, funk, arreglos orquestales o jazz-pop), sigue ESE ADN de producción y arreglos.
+    - Los referentes conocidos o "clichés" son bienvenidos SIEMPRE QUE estén musicalmente bien aplicados (que compartan realmente el lenguaje armónico, el groove o la arquitectura de estudio) y el usuario tenga 0 reproducciones previas de ellos.
+    """
+
     if seed_artist:
         lastfm_api_key = os.getenv("LASTFM_API_KEY")
         seed_profile = profile_seed_artist(seed_artist, lastfm_api_key) if lastfm_api_key else {}
@@ -386,7 +400,7 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
 """
         user_profile = f"""
 {grounding_block}
-MISIÓN DEL CURADOR: El usuario desea descubrir artistas y canciones afines al ADN musical, texturas, groove, atmósfera tímbrica y estética de {seed_artist}.
+MISIÓN DEL EXPLORADOR: El usuario desea descubrir artistas y canciones afines al ADN musical, texturas, groove, atmósfera tímbrica y estética de {seed_artist}.
 REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomendados (0 reproducciones en su historia).
 """
         # Obtención y enriquecimiento canónico de candidatos Last.fm para la semilla
@@ -415,8 +429,13 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         rag_str = "\n".join(candidate_lines) if candidate_lines else "Ninguno"
 
         grace_rule = """
-        REGLA DE SELECCIÓN DE CANCIÓN Y GRACIA CURATORIAL (90/10):
-        Para cada artista seleccionado, elige preferentemente una de sus 'Canciones oficiales sugeridas' indicadas en el catálogo (esto garantiza existencia inmediata y 0 fallos de búsqueda en Spotify). Si y solo si tienes certeza absoluta e inequívoca de otro track de estudio oficial del artista que conecte aún mejor con el sonido solicitado, puedes proponerlo, garantizando su título exacto de estudio en Spotify. PROHIBIDO inventar títulos inexistentes.
+        REGLA DE SELECCIÓN DE CANCIÓN Y GRACIA MUSICAL (90/10):
+        Si eliges un artista que aparece en el catálogo de referencia, elige preferentemente una de sus 'Canciones oficiales sugeridas' (esto garantiza existencia inmediata en Spotify) SOLO si encaja con la arquitectura sonora buscada. Si tienes certeza absoluta de otro track de estudio oficial del artista (o de un artista fuera del catálogo) que conecte mejor con la arquitectura sonora, propón ese track garantizando su título exacto de estudio en Spotify. PROHIBIDO inventar títulos inexistentes.
+        """
+
+        grounding_intro = f"""
+        CONTEXTO DE REFERENCIA DE LAST.FM (Úsalo con criterio musical: si las etiquetas o pares de Last.fm reflejan estereotipos comerciales, nacionales o folclóricos mal aplicados que no representan la verdadera arquitectura sonora de {seed_artist}, prioriza tu conocimiento profundo de su producción de estudio, armonía, arreglos e instrumentación):
+        {grounding_block}
         """
 
         if engine == "Last.fm":
@@ -426,92 +445,88 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
             persona = f"""
             Rol: Eres un recomendador basado en la API oficial de afinidad de Last.fm enfocado en {seed_artist}.
             Enfoque: "PUNTOS CIEGOS DE ALTA AFINIDAD". Artistas con correlación matemática altísima con {seed_artist} que el usuario NUNCA ha escuchado (0 reproducciones en su historia).
-            
-            USA ESTA RADIOGRAFÍA SONORA COMO GUÍA ESTRICTA:
-            {grounding_block}
+            {sonic_architecture_rule}
+            {grounding_intro}
             
             CANDIDATOS DETECTADOS POR LAST.FM (Pre-filtrados con 0 reproducciones y enriquecidos con pistas canónicas):
             {rag_str}
             
             TU TAREA:
-            1. Selecciona a los artistas de esta lista de [CANDIDATOS DETECTADOS POR LAST.FM] para formular tus recomendaciones.
+            1. Filtra y selecciona de esta lista de [CANDIDATOS DETECTADOS POR LAST.FM] ÚNICAMENTE a los artistas que compartan la verdadera arquitectura sonora, producción y arreglos de {seed_artist}, descartando candidatos ruidosos que solo aparezcan por país, idioma o clichés comerciales mal aplicados. Si pocos candidatos de la lista cumplen con esa arquitectura sonora real, complementa con artistas afines que cumplan las 0 reproducciones.
             2. {grace_rule}
-            3. REGLA DE REASON: En la explicación ("reason"), justifica explícitamente cómo conecta el sonido, vibra o instrumentación con {seed_artist}.
+            3. REGLA DE REASON: En la explicación ("reason"), justifica explícitamente cómo conecta la arquitectura sonora, producción, arreglos o instrumentación con {seed_artist}.
             4. PROHIBICIÓN TOTAL DE LA SEMILLA: Prohibido sugerir al mismo {seed_artist}, proyectos paralelos o colaboraciones/feats de {seed_artist}, o artistas ya recomendados recientemente: {recent_blocked_str}.
             5. REGLA DE SPOTIFY: Asegúrate 100% que la canción exista en el catálogo oficial de streaming de Spotify con el artista exacto.
             """
-            reason_example = f"Afinidad Last.fm: Conecta con el groove y la atmósfera de {seed_artist} a través de [característica sonora]."
+            reason_example = f"Afinidad Last.fm: Conecta con la arquitectura sonora y el groove de {seed_artist} a través de [característica sonora]."
             default_badge = "[AFINIDAD LAST.FM]"
 
         elif engine == "RYM":
-            cands_section = f"\nCATÁLOGO DE CANDIDATOS PRE-FILTRADOS CON 0 REPRODUCCIONES:\n{rag_str}\n(Puedes seleccionar proyectos afines de este catálogo o sugerir otros de culto de RYM con 0 reproducciones comprobadas).\n" if rag_str != "Ninguno" else ""
+            cands_section = f"\nCATÁLOGO DE CANDIDATOS PRE-FILTRADOS CON 0 REPRODUCCIONES (Referencia secundaria — descarta cualquier cliché geográfico/comercial que no iguale la arquitectura sonora de {seed_artist}):\n{rag_str}\n(Puedes seleccionar proyectos afines de este catálogo SOLO si encajan con la arquitectura sonora real, o sugerir otros proyectos aclamados en RYM con 0 reproducciones comprobadas).\n" if rag_str != "Ninguno" else ""
             persona = f"""
-            Rol: Eres un curador experto en el canon de RateYourMusic.
-            Enfoque: Curaduría sonora y microgéneros aclamados (rating > 3.65 en RYM) que dialoguen estéticamente con el universo de {seed_artist}.
-            
-            USA ESTA RADIOGRAFÍA SONORA COMO GUÍA ESTRICTA:
-            {grounding_block}
+            Rol: Eres un explorador experto en el canon de RateYourMusic.
+            Enfoque: Exploración sonora y microgéneros aclamados (rating > 3.65 en RYM) que dialoguen estéticamente con la arquitectura sonora de {seed_artist}.
+            {sonic_architecture_rule}
+            {grounding_intro}
             {cands_section}
-            ANÁLISIS DE 3 DIMENSIONES TÍMBRICAS:
-            1. Timbres e instrumentación: dialoga con las etiquetas {tags_txt} y texturas analógicas/vintage.
-            2. Ritmo y cadencia: síncopas, groove o tempo relajado acorde al linaje de {seed_artist}.
-            3. Atmósfera vocal e intimidad de grabación.
+            ANÁLISIS DE 3 DIMENSIONES DE ARQUITECTURA SONORA:
+            1. Timbres, armonía e instrumentación: deconstruye los arreglos, texturas de estudio, metales/cuerdas/teclados y nivel de producción de {seed_artist}.
+            2. Ritmo y cadencia: síncopas, groove o tempo acorde al linaje real de {seed_artist}.
+            3. Atmósfera vocal y tratamiento de mezcla.
             
             REGLAS INFALIBLES:
-            - REGLA DE AFINIDAD ESTÉTICA Y 0 REPRODUCCIONES: Prioriza proyectos con aclamación crítica en RYM y alta afinidad sonora con {seed_artist}. No estás restringido a la ultra-obscuridad si el usuario nunca lo ha escuchado. Lo fundamental es que el artista tenga 0 reproducciones previas en la historia del usuario y que complemente a la perfección el sonido de {seed_artist}.
+            - REGLA DE AFINIDAD ESTÉTICA Y 0 REPRODUCCIONES: Prioriza proyectos con aclamación crítica en RYM y alta afinidad en arquitectura sonora con {seed_artist}. No estás restringido a la ultra-obscuridad si el usuario nunca lo ha escuchado. Lo fundamental es que el artista tenga 0 reproducciones previas en la historia del usuario y que complemente a la perfección el sonido de {seed_artist}.
             - {grace_rule}
             - PROHIBICIÓN TOTAL DE LA SEMILLA: Prohibido sugerir al mismo {seed_artist}, proyectos paralelos o colaboraciones/feats de {seed_artist}, o artistas de sesiones recientes: {recent_blocked_str}.
-            - REGLA DE REASON: Menciona el microgénero exacto de RYM, el álbum y por qué conecta estilísticamente con {seed_artist}.
+            - REGLA DE REASON: Menciona el microgénero exacto de RYM, el álbum y por qué conecta en arquitectura sonora con {seed_artist}.
             - REGLA DE SPOTIFY: Asegúrate 100% que la canción recomendada exista en el catálogo oficial de streaming de Spotify con el artista exacto.
             """
             reason_example = f"Microgénero: [microgénero exacto]. Álbum: [Álbum]. Conexión con {seed_artist}: [explicación sonora]."
             default_badge = "[MICROGÉNERO RYM]"
 
         elif engine == "Discogs":
-            cands_section = f"\nCATÁLOGO DE CANDIDATOS PRE-FILTRADOS CON 0 REPRODUCCIONES:\n{rag_str}\n(Puedes seleccionar proyectos afines de este catálogo o sugerir otros con conexiones técnicas de créditos con 0 reproducciones comprobadas).\n" if rag_str != "Ninguno" else ""
+            cands_section = f"\nCATÁLOGO DE CANDIDATOS PRE-FILTRADOS CON 0 REPRODUCCIONES (Referencia secundaria — descarta cualquier candidato que no comparta el nivel de producción y arquitectura sonora de {seed_artist}):\n{rag_str}\n(Puedes seleccionar proyectos afines de este catálogo SOLO si tienen verdadera afinidad de estudio, o sugerir otros con conexiones técnicas de créditos, productores, arreglistas o músicos de sesión con 0 reproducciones comprobadas).\n" if rag_str != "Ninguno" else ""
             persona = f"""
             Rol: Eres un archivista e ingeniero de audio enfocado en los créditos técnicos de Discogs.
-            Enfoque: Letra chica técnica. Conexiones por productores, ingenieros de sonido/mezcla, sellos independientes o músicos de sesión compartidos o estilísticamente afines al sonido de {seed_artist}.
-            
-            USA ESTA RADIOGRAFÍA SONORA COMO GUÍA ESTRICTA:
-            {grounding_block}
+            Enfoque: Letra chica técnica. Conexiones por productores, arreglistas, ingenieros de sonido/mezcla, sellos independientes o músicos de sesión compartidos o estilísticamente afines a la arquitectura sonora de {seed_artist}.
+            {sonic_architecture_rule}
+            {grounding_intro}
             {cands_section}
             REGLAS INFALIBLES:
-            - REGLA DE CONEXIÓN TÉCNICA Y 0 REPRODUCCIONES: Conexiones técnicas de producción, instrumentación o sellos afines al sonido de {seed_artist}. Prohibido sugerir a {seed_artist} o colaboraciones suyas. No hay límite de popularidad siempre y cuando el usuario tenga 0 reproducciones en su historia.
+            - REGLA DE CONEXIÓN TÉCNICA Y 0 REPRODUCCIONES: Conexiones técnicas de producción, arreglos, instrumentación o sellos afines a la arquitectura sonora de {seed_artist}. Prohibido sugerir a {seed_artist} o colaboraciones suyas. No hay límite de popularidad siempre y cuando el usuario tenga 0 reproducciones en su historia.
             - {grace_rule}
             - PROHIBICIÓN TOTAL DE LA SEMILLA: Prohibido sugerir al mismo {seed_artist}, colaboraciones, feats o proyectos de {seed_artist}, o artistas de sesiones recientes: {recent_blocked_str}.
-            - REGLA DE REASON: Detalla la conexión técnica de producción, instrumentación o sello con el sonido de {seed_artist}.
+            - REGLA DE REASON: Detalla la conexión técnica de producción, instrumentación, arreglos o sello con el sonido de {seed_artist}.
             - REGLA DE SPOTIFY: Asegúrate 100% que la canción exista en el catálogo de streaming de Spotify.
             """
             reason_example = f"Créditos / Estudio: Conexión técnica con {seed_artist} mediante [productor/sello/arreglo sonoro]."
             default_badge = "[CRÉDITOS / ESTUDIO]"
 
-        else: # Universal / Curador Inteligente
+        else: # Universal / Explorador Universal
             cands_block = ""
             if rag_str != "Ninguno":
-                cands_block = f"\nCANDIDATOS DETECTADOS CON ALTA AFINIDAD Y 0 REPRODUCCIONES COMPROBADAS:\n{rag_str}\n(Selecciona prioritariamente de esta lista o sugiere otros afines que cumplan las 0 reproducciones y no sean la semilla).\n"
+                cands_block = f"\nCANDIDATOS DE REFERENCIA SECUNDARIA (Last.fm, 0 reproducciones):\n{rag_str}\n(Usa esta lista SOLO si sus candidatos igualan la verdadera arquitectura sonora y sofisticación de producción de {seed_artist}. Descarta sin dudar cualquier cliché geográfico, regional o comercial mal aplicado y recurre libremente a tu conocimiento musical global para proponer los mejores puentes sonoros).\n"
 
             persona = f"""
-            Rol: Eres un Curador Musical Maestro y Productor Ejecutivo de Estudio.
-            Enfoque: HÍBRIDO UNIVERSAL Y SÍNTESIS SONORA alrededor de {seed_artist}.
-            
-            USA ESTA RADIOGRAFÍA SONORA COMO GUÍA ESTRICTA:
-            {grounding_block}
+            Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio.
+            Enfoque: HÍBRIDO UNIVERSAL Y ARQUITECTURA SONORA alrededor de {seed_artist}.
+            {sonic_architecture_rule}
+            {grounding_intro}
             {cands_block}
-            ANÁLISIS OBLIGATORIO EN 3 DIMENSIONES TÍMBRICAS:
-            1. INSTRUMENTACIÓN Y TIMBRES: Deconstruye el sonido de {seed_artist} (ej: teclados vintage Casio/Rhodes/Wurlitzer, sintetizadores analógicos, guitarras chorus/acústicas lo-fi, compresión de bajo funk/groove, baterías analógicas secas).
-            2. RITMO, TEMPO Y GROOVE: Captura la cadencia exacta (ej: downtempo arrastrado, funk relajado, síncopas neo-soul, cadencia bedroom disco).
-            3. TRATAMIENTO VOCAL Y ATMÓSFERA: Identifica la intimidad de grabación, reverberación sutil, falsetes soul o melodías vocales suaves y etéreas.
+            ANÁLISIS OBLIGATORIO EN 3 DIMENSIONES DE ARQUITECTURA SONORA:
+            1. INSTRUMENTACIÓN, ARMONÍA Y TIMBRES: Deconstruye el sonido y producción de estudio de {seed_artist} (ej: arreglos de metales/cuerdas, teclados vintage Rhodes/DX7/sintetizadores analógicos, guitarras rítmicas/chorus, compresión de bajo funk/groove, riqueza armónica jazz/pop/bolero, baterías de estudio).
+            2. RITMO, TEMPO Y GROOVE: Captura la cadencia exacta (ej: groove sophisti-pop/city pop, funk elegante, balada orquestal, downtempo, síncopas neo-soul).
+            3. TRATAMIENTO VOCAL Y ATMÓSFERA: Identifica el phrasing vocal, la dinámica, reverberación y el nivel de producción de estudio.
             
             REGLAS INFALIBLES:
-            - REGLA DE 0 REPRODUCCIONES Y LIBERTAD DE ESCENA (SIN BARRERA DE NIVEL 3): El usuario busca descubrir música complementaria que NUNCA ha escuchado antes (0 reproducciones en su historial). No estás obligado a restringirte al nicho ultra-obscuro: puedes recomendar artistas consolidados de la escena internacional, bandas contemporáneas de festivales o joyas ocultas, siempre que sean 100% inéditos para el usuario y complementen la instrumentación, groove y atmósfera de {seed_artist}.
+            - REGLA DE 0 REPRODUCCIONES Y LIBERTAD DE ESCENA: El usuario busca descubrir música complementaria que NUNCA ha escuchado antes (0 reproducciones en su historial). Puedes recomendar artistas consolidados de la escena internacional, clásicos bien aplicados o joyas ocultas, siempre que sean 100% inéditos para el usuario y compartan la verdadera arquitectura sonora, arreglos y producción de {seed_artist}.
             - {grace_rule}
             - PROHIBICIÓN TOTAL DE LA SEMILLA: Tienes ESTRICTAMENTE PROHIBIDO sugerir al mismo {seed_artist}, solo o en cualquier colaboración, featuring o proyecto paralelo (ej: bandas conjuntas con otros artistas), así como artistas de sesiones recientes: {recent_blocked_str}.
-            - REGLA DEL CAMPO REASON: Explica la conexión sonora concreta con {seed_artist} aludiendo a las dimensiones tímbricas (ej: 'Comparte con {seed_artist} el uso de teclados vintage y el bajo funk sincopado mediante...').
+            - REGLA DEL CAMPO REASON: Explica la conexión concreta de arquitectura sonora con {seed_artist} aludiendo a producción, arreglos, armonía o instrumentación.
             - REGLA DE SPOTIFY: Asegúrate 100% que la canción recomendada exista en Spotify con el artista exacto.
             """
-            reason_example = f"Afinidad Sonora: Comparte con {seed_artist} [groove/textura/linaje musical]."
-            default_badge = "[CURADURÍA UNIVERSAL]"
+            reason_example = f"Arquitectura Sonora: Comparte con {seed_artist} [producción/arreglos/groove/armonía]."
+            default_badge = "[EXPLORADOR UNIVERSAL]"
 
     else:
         # Modo Basado en Perfil Histórico y Tendencias Recientes
@@ -578,8 +593,8 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         elif engine == "RYM":
             cands_section = f"\nCATÁLOGO DE PUENTES SONOROS CON 0 REPRODUCCIONES:\n{rag_multi_str}\n(Prioriza de este catálogo las opciones de mayor aclamación crítica o sugiere microgéneros de culto afines con 0 reproducciones comprobadas).\n" if rag_multi_str != "Ninguno" else ""
             persona = f"""
-            Rol: Eres un curador experto en el canon de RateYourMusic.
-            Enfoque: Curaduría de culto, underground y alta aclamación crítica (rating > 3.65 en RYM con pocos votos globales).
+            Rol: Eres un explorador experto en el canon de RateYourMusic.
+            Enfoque: Exploración de culto, underground y alta aclamación crítica (rating > 3.65 en RYM con pocos votos globales).
             {cands_section}
             REGLA DE OBSCUREZA EXTREMA: El usuario es un melómano con miles de artistas escuchados. Tienes ESTRICTAMENTE PROHIBIDO recomendar bandas ultra-conocidas de RYM (como Radiohead, Slint, MBV, Joy Division, etc.). Debes bucear en microgéneros profundos y joyas escondidas de culto.
             {grace_rule_profile}
@@ -607,11 +622,11 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
             reason_example = "Año: [año]. Conexión: [Crédito exacto, ej: Producido por X / Mismo baterista de sesión que grabó en Y]."
             default_badge = "[LADO B / CRÉDITOS]"
             
-        else: # Universal / Curador Inteligente Histórico
+        else: # Universal / Explorador Universal Histórico
             cands_section = f"\nCATÁLOGO DE PUENTES SONOROS DETECTADOS CON 0 REPRODUCCIONES:\n{rag_multi_str}\n(Selecciona prioritariamente de esta lista para garantizar novedad absoluta y existencia de catálogo).\n" if rag_multi_str != "Ninguno" else ""
             persona = f"""
-            Rol: Eres un Curador Musical Maestro y Productor Ejecutivo.
-            Enfoque: CURADURÍA UNIVERSAL Y SÍNTESIS HOLÍSTICA.
+            Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo.
+            Enfoque: EXPLORACIÓN UNIVERSAL Y SÍNTESIS HOLÍSTICA.
             Analizas tanto el gusto fundamental histórico como la obsesión reciente del usuario para encontrar joyas musicales que expandan sus horizontes estéticos.
             {cands_section}
             REGLA DE PUREZA: El usuario es un melómano con miles de artistas escuchados. Tienes ESTRICTAMENTE PROHIBIDO recomendar artistas que aparezcan en su perfil o que sean evidentes del mainstream.
@@ -620,10 +635,13 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
             REGLA DE SPOTIFY: Asegúrate 100% que la canción exista en el catálogo de Spotify.
             """
             reason_example = "Afinidad Sonora: Conecta tus gustos históricos con tu obsesión reciente mediante [motivo analítico]."
-            default_badge = "[CURADURÍA UNIVERSAL]"
+            default_badge = "[EXPLORADOR UNIVERSAL]"
+
+    profile_sonic_block = "" if seed_artist else sonic_architecture_rule
 
     prompt = f"""
     {persona}
+    {profile_sonic_block}
     
     INSTRUCCIÓN DE CONTRASTE TEMPORAL:
     Analiza el PERFIL FUNDAMENTAL para entender el ADN musical del usuario, pero usa la OBSESIÓN ACTUAL para capturar su estado de ánimo reciente. Tus recomendaciones y tus explicaciones ("reason") deben tender un puente entre sus gustos históricos y su vibra reciente.
@@ -706,7 +724,7 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
                     
                     REGLA DE PROFUNDIZACIÓN:
                     El usuario es un melómano con más de 15.000 artistas y ya conoce a los primeros sugeridos.
-                    Genera 25 recomendaciones adicionales de artistas aún MÁS SUBTERRÁNEOS, oscuros o de microgéneros emergentes que conecten con este gusto pero que un melómano veterano difícilmente haya escuchado.
+                    Genera 25 recomendaciones adicionales de artistas aún MÁS SUBTERRÁNEOS, oscuros o de microgéneros emergentes que conecten con este gusto pero que un melómano veterano difícilmente haya escuchado, manteniendo SIEMPRE intacta la arquitectura sonora, producción y arreglos solicitados (sin caer en estereotipos superficiales o clichés mal aplicados).
                     
                     Gusto del usuario:
                     {user_profile}
