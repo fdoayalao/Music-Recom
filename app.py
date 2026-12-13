@@ -905,20 +905,55 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                     
                 with st.spinner(spinner_text):
                     try:
-                        # Cargar artistas de toda la historia y artistas ya recomendados recientemente
+                        # Cargar artistas de toda la historia, artistas ya recomendados y temas favoritos de la semilla
+                        # Cada consulta corre en bloque independiente para que un fallo auxiliar nunca degrade el historial completo
+                        seed_user_tracks = []
+                        clean_seed_input = seed_artist.strip() if rec_mode == "Por Artista Específico (Semilla)" else ""
+                        lista_historica = []
+                        lista_guardados = []
                         if engine:
                             try:
                                 with engine.connect() as conn:
                                     all_hist_res = conn.execute(text("SELECT DISTINCT artist_name FROM spotify_history")).fetchall()
                                     lista_historica = [r[0] for r in all_hist_res if r[0]]
+                            except Exception as e_hist:
+                                print(f"Aviso cargando historial completo: {e_hist}")
+                            try:
+                                with engine.connect() as conn:
                                     saved_res = conn.execute(text("SELECT DISTINCT artist_name FROM saved_recommendations")).fetchall()
                                     lista_guardados = [r[0] for r in saved_res if r[0]]
-                            except Exception:
-                                lista_historica = df['artist_name'].dropna().unique().tolist()
-                                lista_guardados = []
-                        else:
+                            except Exception as e_saved:
+                                print(f"Aviso cargando diario de recomendaciones: {e_saved}")
+                            if clean_seed_input:
+                                try:
+                                    with engine.connect() as conn:
+                                        s_rows = conn.execute(text("""
+                                            SELECT track_name, album_name, COUNT(*) as plays
+                                            FROM spotify_history
+                                            WHERE LOWER(TRIM(artist_name)) = LOWER(TRIM(:seed))
+                                            GROUP BY track_name, album_name
+                                            ORDER BY plays DESC
+                                            LIMIT 12
+                                        """), {"seed": clean_seed_input}).fetchall()
+                                        seed_user_tracks = [
+                                            {'track': r[0], 'album': r[1] or '', 'plays': int(r[2])}
+                                            for r in s_rows if r[0]
+                                        ]
+                                except Exception as e_seed:
+                                    print(f"Aviso cargando temas de semilla: {e_seed}")
+
+                        if not lista_historica:
                             lista_historica = df['artist_name'].dropna().unique().tolist()
-                            lista_guardados = []
+
+                        if clean_seed_input and not seed_user_tracks and not df.empty:
+                            sub_df = df[df['artist_name'].astype(str).str.strip().str.lower() == clean_seed_input.lower()]
+                            if not sub_df.empty:
+                                grp = sub_df.groupby(['track_name', 'album_name']).size().reset_index(name='plays')
+                                grp = grp.sort_values('plays', ascending=False).head(12)
+                                seed_user_tracks = [
+                                    {'track': r['track_name'], 'album': r['album_name'] or '', 'plays': int(r['plays'])}
+                                    for _, r in grp.iterrows()
+                                ]
                             
                         lista_2026 = df[df['year'] == 2026]['artist_name'].dropna().unique().tolist()
                         
@@ -994,13 +1029,28 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                             rec_kwargs['artistas_guardados'] = lista_guardados
                         if 'confirmed_hits' in sig.parameters or has_kwargs:
                             rec_kwargs['confirmed_hits'] = confirmed_hits
+                        if 'seed_user_tracks' in sig.parameters or has_kwargs:
+                            rec_kwargs['seed_user_tracks'] = seed_user_tracks
                             
                         candidates = get_recommendations(**rec_kwargs)
                         
                         recs = []
                         token_info = st.session_state.get('spotify_token')
                         clean_seed = seed_artist.strip() if rec_mode == "Por Artista Específico (Semilla)" else None
-                        blocked_pool_set = set(lista_historica or []) | set(lista_guardados or [])
+                        try:
+                            from recommender import normalize_name as _norm_art, get_artist_variations as _art_vars
+                        except ImportError:
+                            _norm_art = lambda x: "".join(c for c in str(x).lower() if c.isalnum() or c.isspace()).strip()
+                            _art_vars = lambda x: {_norm_art(x)} if _norm_art(x) else set()
+
+                        # Normalización completa del conjunto bloqueado (defensa en profundidad contra mayúsculas/puntuación)
+                        blocked_pool_set = set()
+                        for _a in (lista_historica or []) + (lista_guardados or []):
+                            if _a:
+                                _na = _norm_art(_a)
+                                if _na:
+                                    blocked_pool_set.add(_na)
+                                blocked_pool_set.update(_art_vars(_a))
 
                         if candidates and filter_unsaved_tracks:
                             try:
@@ -1018,19 +1068,27 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                         elif candidates:
                             recs = candidates[:10]
                             
-                        # BUCLE DE AUTO-RECUPERACIÓN: Garantía Innegociable de 10 Canciones
-                        if len(recs) < 10 and get_recommendations:
-                            seen_artists_so_far = set(
-                                [r.get('artist', '') for r in recs if r.get('artist')] + 
-                                [c.get('artist', '') for c in (candidates or []) if c.get('artist')]
-                            )
+                        # BUCLE DE AUTO-RECUPERACIÓN REAL: Hasta 3 pasadas para garantizar 10 canciones
+                        max_recovery_attempts = 3
+                        recovery_attempt = 0
+                        seen_artists_so_far = set(
+                            [r.get('artist', '') for r in recs if r.get('artist')] + 
+                            [c.get('artist', '') for c in (candidates or []) if c.get('artist')]
+                        )
+                        while len(recs) < 10 and get_recommendations and recovery_attempt < max_recovery_attempts:
+                            recovery_attempt += 1
                             needed = 10 - len(recs)
                             try:
                                 recovery_kwargs = dict(rec_kwargs)
-                                recovery_kwargs['exclude_artists'] = seen_artists_so_far
+                                recovery_kwargs['exclude_artists'] = set(seen_artists_so_far)
                                 recovery_kwargs['num_recommendations'] = 30
                                 recovery_candidates = get_recommendations(**recovery_kwargs)
-                                if recovery_candidates and filter_unsaved_tracks:
+                                if not recovery_candidates:
+                                    break
+                                for c in recovery_candidates:
+                                    if c.get('artist'):
+                                        seen_artists_so_far.add(c.get('artist'))
+                                if filter_unsaved_tracks:
                                     existing_artists_list = [r.get('artist') for r in recs if r.get('artist')]
                                     more_recs = filter_unsaved_tracks(
                                         token_info, 
@@ -1042,11 +1100,13 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                                     )
                                     for mr in more_recs:
                                         if len(recs) < 10:
-                                            mr_art = mr.get('artist', '').strip().lower()
-                                            if not any(r.get('artist', '').strip().lower() == mr_art for r in recs):
+                                            mr_art = _norm_art(mr.get('artist', ''))
+                                            if not any(_norm_art(r.get('artist', '')) == mr_art for r in recs):
                                                 recs.append(mr)
+                                                seen_artists_so_far.add(mr.get('artist', ''))
                             except Exception as ex_recovery:
-                                print(f"Aviso en pasada de auto-recuperación: {ex_recovery}")
+                                print(f"Aviso en pasada de auto-recuperación #{recovery_attempt}: {ex_recovery}")
+                                break
                                 
                         if recs:
                             st.session_state['current_recs'] = recs

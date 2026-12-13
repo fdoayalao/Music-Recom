@@ -6,10 +6,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 try:
-    from recommender import normalize_name, is_seed_conflict, is_artist_blocked
+    from recommender import normalize_name, is_seed_conflict, is_artist_blocked, get_artist_variations
 except ImportError:
     def normalize_name(n):
         return "".join(c for c in str(n).lower() if c.isalnum() or c.isspace()).strip()
+    def get_artist_variations(n):
+        norm = normalize_name(n)
+        return {norm} if norm else set()
     def is_seed_conflict(c, s):
         return normalize_name(c) == normalize_name(s) if s else False
     def is_artist_blocked(c, b):
@@ -497,9 +500,39 @@ def find_verified_spotify_track(sp, artist, track):
     SÍ existe en Spotify con coincidencia exacta, rescata su tema más representativo
     para preservar el descubrimiento estético.
     """
+    import time
     norm_artist = clean_text(artist)
     norm_track = clean_text(track)
     if not norm_artist:
+        return None
+
+    def artist_matches(sp_name):
+        sp_norm = clean_text(sp_name)
+        if not sp_norm:
+            return False
+        if sp_norm == norm_artist:
+            return True
+        if len(sp_norm) >= 4 and len(norm_artist) >= 4:
+            return (sp_norm in norm_artist) or (norm_artist in sp_norm)
+        return False
+
+    def safe_search(q, limit=5):
+        for attempt in range(2):
+            try:
+                return sp.search(q=q, type='track', limit=limit)
+            except spotipy.exceptions.SpotifyException as se:
+                if getattr(se, 'http_status', None) == 429 and attempt == 0:
+                    retry_after = 1.0
+                    try:
+                        hdrs = getattr(se, 'headers', None) or {}
+                        retry_after = min(float(hdrs.get('Retry-After', 1.0)), 2.5)
+                    except Exception:
+                        retry_after = 1.0
+                    time.sleep(retry_after)
+                    continue
+                return None
+            except Exception:
+                return None
         return None
         
     queries = [
@@ -510,45 +543,34 @@ def find_verified_spotify_track(sp, artist, track):
     
     # 1. Búsqueda directa del tema sugerido
     for q in queries:
-        try:
-            res = sp.search(q=q, type='track', limit=5)
-            items = res.get('tracks', {}).get('items', [])
-            for item in items:
-                # 1. Verificar coincidencia del artista
-                artist_matched = any(
-                    clean_text(art.get('name', '')) == norm_artist or
-                    clean_text(art.get('name', '')) in norm_artist or
-                    norm_artist in clean_text(art.get('name', ''))
-                    for art in item.get('artists', [])
-                )
-                if not artist_matched:
-                    continue
-                    
-                # 2. Verificar coincidencia del título de la canción
-                sp_track = clean_text(item.get('name', ''))
-                if norm_track and (norm_track in sp_track or sp_track in norm_track):
-                    return item
-        except Exception:
+        res = safe_search(q, limit=5)
+        if not res:
             continue
-            
-    # 2. Smart Rescue: Rescate del tema representativo oficial en Spotify del artista confirmado
-    try:
-        res = sp.search(q=f'artist:"{artist}"', type='track', limit=3)
         items = res.get('tracks', {}).get('items', [])
         for item in items:
-            for art in item.get('artists', []):
-                sp_art_norm = clean_text(art.get('name', ''))
-                if sp_art_norm == norm_artist or sp_art_norm in norm_artist or norm_artist in sp_art_norm:
-                    return item
-    except Exception:
-        pass
+            # 1. Verificar coincidencia del artista
+            if not any(artist_matches(art.get('name', '')) for art in item.get('artists', [])):
+                continue
+                
+            # 2. Verificar coincidencia del título de la canción
+            sp_track = clean_text(item.get('name', ''))
+            if norm_track and (norm_track in sp_track or sp_track in norm_track):
+                return item
+            
+    # 2. Smart Rescue: Rescate del tema representativo oficial en Spotify del artista confirmado
+    res = safe_search(f'artist:"{artist}"', limit=3)
+    if res:
+        items = res.get('tracks', {}).get('items', [])
+        for item in items:
+            if any(artist_matches(art.get('name', '')) for art in item.get('artists', [])):
+                return item
         
     return None
 
 def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_pool=None, seed_artist=None, existing_artists=None, *args, **kwargs):
     """
     Toma candidatos de canciones y:
-    1. Verifica concurrentemente que existan 100% en el catálogo de Spotify (max_workers=5).
+    1. Verifica concurrentemente que existan 100% en el catálogo de Spotify (max_workers=3).
     2. Evita repetir el mismo artista dentro de la misma tanda y a través de pasadas previas (existing_artists).
     3. Descarta de forma absoluta cualquier track donde participe el artista semilla o un artista bloqueado (historial / guardados).
     4. Descarta canciones que el usuario ya tenga guardadas en sus 'Me Gusta' de Spotify usando una llamada única por lote (batch).
@@ -569,6 +591,17 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
         else:
             sp = spotipy.Spotify(client_credentials_manager=SpotifyClientCredentials())
             has_user_auth = False
+
+    # Normalización defensiva obligatoria de blocked_pool (corrige falsos negativos por mayúsculas/puntuación)
+    norm_blocked_pool = set()
+    if blocked_pool:
+        for b in blocked_pool:
+            if b:
+                nb = normalize_name(b)
+                if nb:
+                    norm_blocked_pool.add(nb)
+                for v in get_artist_variations(b):
+                    norm_blocked_pool.add(v)
             
     # 1. Pre-filtrado en memoria ultrarrápido (sin llamadas I/O)
     seen_raw_artists = set(normalize_name(a) for a in (existing_artists or []) if a)
@@ -588,7 +621,7 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
         if seed_artist and is_seed_conflict(artist, seed_artist):
             continue
             
-        if blocked_pool and is_artist_blocked(artist, blocked_pool):
+        if norm_blocked_pool and is_artist_blocked(artist, norm_blocked_pool):
             continue
             
         seen_raw_artists.add(norm_art)
@@ -597,18 +630,18 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
     if not candidates_to_search:
         return []
         
-    # 2. Búsqueda paralela en Spotify (max_workers=5 para velocidad y thread-safety)
+    # 2. Búsqueda paralela controlada en Spotify (max_workers=3 para evitar rate-limits 429)
     def search_worker(cand):
         c_art = cand.get('artist', cand.get('artist_name', ''))
         c_trk = cand.get('item', cand.get('track', cand.get('track_name', '')))
         found_item = find_verified_spotify_track(sp, c_art, c_trk)
         return cand, found_item
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(search_worker, c) for c in candidates_to_search]
         results = [f.result() for f in futures]
         
-    # 3. Post-filtrado de artistas acreditados (Escudo Spotify)
+    # 3. Post-filtrado de artistas acreditados (Escudo Spotify sobre TODOS los co-artistas)
     pre_verified = []
     seen_artists = set(normalize_name(a) for a in (existing_artists or []) if a)
     seen_tracks = set()
@@ -624,7 +657,8 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
             continue
             
         # Escudo Historial: ¿Participa algún artista bloqueado en historial o guardados?
-        if blocked_pool and any(is_artist_blocked(art.get('name', ''), blocked_pool) for art in track_artists):
+        # Bloquea colaboraciones y supergrupos (ej. Silk Sonic -> Bruno Mars + Anderson .Paak)
+        if norm_blocked_pool and any(is_artist_blocked(art.get('name', ''), norm_blocked_pool) for art in track_artists):
             continue
             
         primary_sp_artist = track_artists[0]['name'] if track_artists else cand_info.get('artist', '')
