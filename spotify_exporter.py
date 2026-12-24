@@ -567,13 +567,15 @@ def find_verified_spotify_track(sp, artist, track):
         
     return None
 
-def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_pool=None, seed_artist=None, existing_artists=None, *args, **kwargs):
+def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_pool=None, seed_artist=None, existing_artists=None, allow_reconnection=False, blocked_tracks=None, *args, **kwargs):
     """
     Toma candidatos de canciones y:
     1. Verifica concurrentemente que existan 100% en el catálogo de Spotify (max_workers=3).
     2. Evita repetir el mismo artista dentro de la misma tanda y a través de pasadas previas (existing_artists).
     3. Descarta de forma absoluta cualquier track donde participe el artista semilla o un artista bloqueado (historial / guardados).
-    4. Descarta canciones que el usuario ya tenga guardadas en sus 'Me Gusta' de Spotify usando una llamada única por lote (batch).
+    4. Si allow_reconnection=True (Pasada de Rescate), valida al artista contra blocked_pool (hard_blocked_artists)
+       y valida la canción contra blocked_tracks (0 plays históricos del track).
+    5. Descarta canciones que el usuario ya tenga guardadas en sus 'Me Gusta' de Spotify usando una llamada única por lote (batch).
     Devuelve hasta target_count canciones totalmente validadas y enriquecidas con track_uri, cover_url y spotify_url.
     """
     from concurrent.futures import ThreadPoolExecutor
@@ -602,6 +604,24 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
                     norm_blocked_pool.add(nb)
                 for v in get_artist_variations(b):
                     norm_blocked_pool.add(v)
+
+    # Normalización de blocked_tracks (usado cuando allow_reconnection=True para exigir 0 plays de la canción)
+    blocked_track_uris = set()
+    blocked_track_norms = set()
+    if allow_reconnection and blocked_tracks:
+        for bt in blocked_tracks:
+            if not bt:
+                continue
+            bts = str(bt).strip()
+            if bts.startswith("spotify:track:"):
+                blocked_track_uris.add(bts)
+            else:
+                nb_t = normalize_name(bts)
+                if nb_t:
+                    blocked_track_norms.add(nb_t)
+                cl_t = clean_text(bts)
+                if cl_t:
+                    blocked_track_norms.add(cl_t)
             
     # 1. Pre-filtrado en memoria ultrarrápido (sin llamadas I/O)
     seen_raw_artists = set(normalize_name(a) for a in (existing_artists or []) if a)
@@ -623,6 +643,10 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
             
         if norm_blocked_pool and is_artist_blocked(artist, norm_blocked_pool):
             continue
+
+        if allow_reconnection and blocked_track_norms:
+            if normalize_name(track) in blocked_track_norms or clean_text(track) in blocked_track_norms:
+                continue
             
         seen_raw_artists.add(norm_art)
         candidates_to_search.append(info)
@@ -685,6 +709,13 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
         track_name_norm = normalize_name(found.get('name', ''))
         if track_name_norm in seen_tracks:
             continue
+
+        # En modo Reconexión: bloqueo absoluto de cualquier track ya escuchado (por URI o título normalizado/limpio)
+        if allow_reconnection:
+            sp_uri = found.get('uri', '')
+            sp_clean_title = clean_text(found.get('name', ''))
+            if (sp_uri and sp_uri in blocked_track_uris) or (track_name_norm in blocked_track_norms) or (sp_clean_title in blocked_track_norms):
+                continue
             
         enriched = dict(cand_info)
         enriched['track_uri'] = found['uri']

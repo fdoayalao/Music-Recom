@@ -925,3 +925,224 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
     except Exception as e:
         print(f"Error procesando recomendaciones: {e}")
         raise e
+
+
+def _clean_track_key(track_name):
+    """Normaliza títulos de canciones eliminando paréntesis/sufijos de remaster para detección estricta."""
+    import re
+    s = str(track_name or '').lower().strip()
+    s = re.sub(r'\(.*?\)', '', s)
+    s = re.sub(r'\[.*?\]', '', s)
+    s = re.sub(r'-\s*(remaster(ed)?|single\s*version|live|radio\s*edit|edit|mono|stereo|bonus\s*track).*$', '', s, flags=re.IGNORECASE)
+    return normalize_name(s)
+
+
+def get_reconnection_fallback_recommendations(
+    seed_artist,
+    needed_count,
+    hard_blocked_artists,
+    reconnection_artists,
+    blocked_tracks,
+    seed_user_tracks=None,
+    exclude_artists=None
+):
+    """
+    Pasada de Rescate Condicional (Tiered Fallback) exclusiva para Explorador Universal (Modo Semilla).
+    Se activa ÚNICAMENTE cuando el pipeline estricto de 0 plays devuelve < 10 canciones verificadas.
+    Completa hasta min(needed_count, 3) canciones permitiendo artistas de `reconnection_artists`
+    (sin escuchar en >= 180 días) o artistas nuevos, exigiendo SIEMPRE 0 reproducciones en `blocked_tracks`.
+    """
+    seed_artist = (seed_artist or "").strip()
+    if not seed_artist:
+        return []
+
+    rescue_slots = max(1, min(int(needed_count or 1), 3))
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        try:
+            import streamlit as st
+            if hasattr(st, 'secrets'):
+                api_key = st.secrets.get("GEMINI_API_KEY")
+        except Exception:
+            pass
+    if not api_key:
+        return []
+
+    genai.configure(api_key=api_key)
+    models_to_try = [
+        'gemini-3.5-flash-lite',
+        'gemini-flash-latest',
+        'gemini-3.8-flash',
+        'gemini-flash-lite-latest',
+        'gemini-3.1-flash-lite'
+    ]
+
+    # 1. Normalizar hard_blocked_pool (últimos 180 días + saved_recommendations + semilla + vistos en tanda)
+    hard_blocked_pool = set()
+    for a in list(hard_blocked_artists or []) + list(exclude_artists or []):
+        if a:
+            na = normalize_name(a)
+            if na:
+                hard_blocked_pool.add(na)
+            hard_blocked_pool.update(get_artist_variations(a))
+    hard_blocked_pool.add(normalize_name(seed_artist))
+
+    reconnection_norm_set = set()
+    for a in (reconnection_artists or []):
+        if a:
+            na = normalize_name(a)
+            if na and na not in hard_blocked_pool:
+                reconnection_norm_set.add(na)
+
+    # 2. Normalizar blocked_tracks (0 plays absoluto para la canción recomendada)
+    blocked_track_norms = set()
+    for t in (blocked_tracks or []):
+        if not t:
+            continue
+        ts = str(t).strip()
+        if ts.startswith("spotify:track:"):
+            continue
+        nt = normalize_name(ts)
+        if nt:
+            blocked_track_norms.add(nt)
+        ct = _clean_track_key(ts)
+        if ct:
+            blocked_track_norms.add(ct)
+
+    # 3. Contexto de semilla + brújula seed_user_tracks + mini-pool de reconexión
+    lastfm_api_key = os.getenv("LASTFM_API_KEY")
+    seed_profile = profile_seed_artist(seed_artist, lastfm_api_key) if lastfm_api_key else {}
+    bio_txt = seed_profile.get('bio', '')
+    tags_txt = ", ".join(seed_profile.get('tags', [])) if seed_profile.get('tags') else "No especificado"
+
+    user_tracks_block = ""
+    if seed_user_tracks:
+        formatted_ut = ", ".join([
+            f'"{ut["track"]}" (Álbum: {ut["album"]}, {ut["plays"]} escuchas)' if ut.get("album") else f'"{ut["track"]}" ({ut["plays"]} escuchas)'
+            for ut in seed_user_tracks[:12]
+        ])
+        user_tracks_block = (
+            f"- CANCIONES Y ÁLBUMES QUE EL USUARIO REALMENTE ESCUCHA DE {seed_artist} "
+            f"(BRÚJULA ABSOLUTA DE ARQUITECTURA SONORA): {formatted_ut}\n"
+        )
+
+    reconnection_pool_block = ""
+    if lastfm_api_key:
+        fallback_cands = get_universal_seed_hybrid_pool(
+            seed_artist,
+            seed_profile.get('tags', []),
+            lastfm_api_key,
+            hard_blocked_pool,
+            target_size=24
+        )
+        pool_lines = []
+        for fc in fallback_cands:
+            fc_norm = normalize_name(fc['name'])
+            tag_origin = "RECONEXIÓN +6 MESES" if fc_norm in reconnection_norm_set else "INÉDITO"
+            unheard_tracks = [
+                trk for trk in fc.get('top_tracks', [])
+                if normalize_name(trk) not in blocked_track_norms and _clean_track_key(trk) not in blocked_track_norms
+            ]
+            tracks_fmt = ", ".join(unheard_tracks) if unheard_tracks else "Elegir Lado B / corte profundo inédito de estudio"
+            pool_lines.append(f"- {fc['name']} ({tag_origin}) | Tracks sugeridos: [{tracks_fmt}]")
+        if pool_lines:
+            reconnection_pool_block = (
+                "\n[POOL DE RESCATE PRE-FILTRADO (SOLO ARTISTAS >= 6 MESES SIN ESCUCHAR O NUEVOS)]:\n"
+                + "\n".join(pool_lines)
+                + "\n"
+            )
+
+    already_excluded_str = ", ".join(list(exclude_artists or [])[:45]) if exclude_artists else "Ninguno"
+    request_pool_size = max(rescue_slots * 4, 12)
+
+    prompt = f"""
+    Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio ejecutando una PASADA DE RESCATE DE ALTA PRECISIÓN para completar {rescue_slots} espacios faltantes alrededor de {seed_artist}.
+
+    PRINCIPIO RECTOR — ARQUITECTURA SONORA POR ENCIMA DE ETIQUETAS SUPERFICIALES:
+    - Evalúa estrictamente bajo las 3 dimensiones de Arquitectura Sonora:
+      1. Instrumentación, armonía y timbres de estudio.
+      2. Ritmo, tempo y groove.
+      3. Tratamiento vocal y atmósfera de grabación.
+    - VETO ESTRICTO DE INCOHERENCIA: PROHIBIDO recomendar reggaetón, trap, pop urbano moderno, cumbia o rancheras/mariachi cuando la semilla es sophisti-pop, city pop, funk/boogie, soul, jazz-pop o bolero orquestal.
+
+    [CONTEXTO DE LA SEMILLA]:
+    - Artista Semilla: {seed_artist}
+    {user_tracks_block}- Contexto: {bio_txt if bio_txt else f'Proyecto musical de {seed_artist}'}
+    - Referencia de Etiquetas: {tags_txt}
+    {reconnection_pool_block}
+
+    REGLAS ESTRICTAS DE ESTA PASADA DE RESCATE:
+    1. Puedes elegir artistas que el usuario NO ha escuchado en los últimos 6 meses (marcados como RECONEXIÓN +6 MESES en el pool o de tu conocimiento global que encajen perfecto con la arquitectura sonora de {seed_artist}) O artistas nuevos aún no propuestos.
+    2. PROHIBICIÓN ABSOLUTA DE CANCIÓN CONOCIDA: La canción ('item') DEBE ser 100% nueva para el usuario (0 reproducciones históricas). Para artistas de reconexión, elige un Lado B, corte profundo de álbum o joya menos evidente — NUNCA su hit más trillado si es probable que ya lo haya escuchado.
+    3. PROHIBIDO repetir al artista semilla ({seed_artist}), proyectos paralelos/feats de la semilla, o artistas ya usados/descartados en esta sesión: {already_excluded_str}.
+    4. Asegúrate 100% de que la canción y el artista existan exactamente así en Spotify.
+
+    Genera un pool de {request_pool_size} candidatos ordenados de mejor a menor encaje sonoro para que el verificador de Spotify seleccione los {rescue_slots} mejores verificados con 0 escuchas de track.
+
+    Devuelve la salida ESTRICTAMENTE como un JSON array de objetos con las siguientes claves:
+    - "artist": El nombre del artista.
+    - "item": El nombre exacto de la canción de estudio inédita en Spotify.
+    - "reason": Explicación concisa en español de la conexión de arquitectura sonora con {seed_artist} (mencionando que es una reconexión / lado B inédito si aplica).
+    - "badge": Usa "[RECONEXIÓN]" (o "[LADO B]" si es un corte profundo de álbum).
+
+    Do not output any markdown formatting like ```json or anything else. Just the raw JSON array.
+    """
+
+    response = None
+    for model_name in models_to_try:
+        try:
+            model = genai.GenerativeModel(
+                model_name,
+                generation_config=genai.GenerationConfig(response_mime_type="application/json")
+            )
+            response = model.generate_content(prompt)
+            if response and response.text:
+                break
+        except Exception as e:
+            print(f"Aviso rescate modelo '{model_name}': {e}")
+            continue
+
+    if not response or not response.text:
+        return []
+
+    try:
+        text_out = response.text.strip()
+        s_idx = text_out.find('[')
+        e_idx = text_out.rfind(']')
+        if s_idx == -1 or e_idx == -1:
+            return []
+        raw_items = json.loads(text_out[s_idx:e_idx + 1])
+
+        filtered = []
+        seen_batch = set()
+        for rec in raw_items:
+            raw_a = str(rec.get('artist', '')).strip()
+            raw_t = str(rec.get('item', '')).strip()
+            if not raw_a or not raw_t:
+                continue
+            if is_seed_conflict(raw_a, seed_artist):
+                continue
+            if is_artist_blocked(raw_a, hard_blocked_pool):
+                continue
+            if normalize_name(raw_t) in blocked_track_norms or _clean_track_key(raw_t) in blocked_track_norms:
+                continue
+            a_norm = normalize_name(raw_a)
+            if a_norm in seen_batch:
+                continue
+
+            # Asegurar badge distintivo de rescate (RECONEXIÓN o LADO B)
+            raw_badge = str(rec.get('badge', '')).upper()
+            if "LADO B" in raw_badge:
+                rec['badge'] = "[LADO B]"
+            else:
+                rec['badge'] = "[RECONEXIÓN]"
+
+            filtered.append(rec)
+            seen_batch.add(a_norm)
+            if len(filtered) >= request_pool_size:
+                break
+        return filtered
+    except Exception as e:
+        print(f"Error procesando rescate de reconexión: {e}")
+        return []

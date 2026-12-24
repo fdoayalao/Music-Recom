@@ -12,9 +12,10 @@ load_dotenv()
 
 # Import new modules safely
 try:
-    from recommender import get_recommendations
+    from recommender import get_recommendations, get_reconnection_fallback_recommendations
 except ImportError:
     get_recommendations = None
+    get_reconnection_fallback_recommendations = None
 
 try:
     from spotify_exporter import (
@@ -1107,6 +1108,108 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                             except Exception as ex_recovery:
                                 print(f"Aviso en pasada de auto-recuperación #{recovery_attempt}: {ex_recovery}")
                                 break
+
+                        # PASADA DE RESCATE CONDICIONAL (Tiered Fallback):
+                        # Solo para Explorador Universal (Modo Semilla) si tras el pipeline estricto de 0 plays quedaron < 10 canciones.
+                        if len(recs) < 10 and motor == "Universal" and clean_seed and get_reconnection_fallback_recommendations:
+                            try:
+                                rescue_needed = min(10 - len(recs), 3)
+                                cutoff_180d = pd.Timestamp.now('UTC') - pd.Timedelta(days=180)
+                                recent_artists_180d = set()
+                                old_artists_180d = set()
+                                blocked_tracks_set = set()
+
+                                loaded_tiers = False
+                                if engine:
+                                    try:
+                                        with engine.connect() as conn:
+                                            art_ts_rows = conn.execute(text("""
+                                                SELECT artist_name, MAX(ts) AS last_played
+                                                FROM spotify_history
+                                                GROUP BY artist_name
+                                            """)).fetchall()
+                                            for r_art, r_lp in art_ts_rows:
+                                                if not r_art:
+                                                    continue
+                                                lp_ts = pd.to_datetime(r_lp, utc=True, errors='coerce')
+                                                if pd.notna(lp_ts) and lp_ts >= cutoff_180d:
+                                                    recent_artists_180d.add(r_art)
+                                                else:
+                                                    old_artists_180d.add(r_art)
+
+                                            trk_rows = conn.execute(text("""
+                                                SELECT DISTINCT track_name, track_uri
+                                                FROM spotify_history
+                                            """)).fetchall()
+                                            for r_tn, r_uri in trk_rows:
+                                                if r_tn:
+                                                    blocked_tracks_set.add(r_tn)
+                                                if r_uri:
+                                                    blocked_tracks_set.add(r_uri)
+
+                                            saved_trk_rows = conn.execute(text("""
+                                                SELECT DISTINCT track_name
+                                                FROM saved_recommendations
+                                            """)).fetchall()
+                                            for (r_stn,) in saved_trk_rows:
+                                                if r_stn:
+                                                    blocked_tracks_set.add(r_stn)
+                                        loaded_tiers = True
+                                    except Exception as e_tier_db:
+                                        print(f"Aviso cargando conjuntos de rescate desde DB: {e_tier_db}")
+
+                                if not loaded_tiers and not df.empty:
+                                    df_ts_utc = pd.to_datetime(df['ts'], utc=True, errors='coerce')
+                                    art_max_ts = df.assign(_ts_utc=df_ts_utc).groupby('artist_name')['_ts_utc'].max()
+                                    for a_name, lp_ts in art_max_ts.items():
+                                        if not a_name:
+                                            continue
+                                        if pd.notna(lp_ts) and lp_ts >= cutoff_180d:
+                                            recent_artists_180d.add(a_name)
+                                        else:
+                                            old_artists_180d.add(a_name)
+                                    for r_tn in df['track_name'].dropna().unique():
+                                        blocked_tracks_set.add(r_tn)
+                                    if 'track_uri' in df.columns:
+                                        for r_uri in df['track_uri'].dropna().unique():
+                                            blocked_tracks_set.add(r_uri)
+
+                                hard_blocked_artists = set(recent_artists_180d) | set(lista_guardados or []) | {clean_seed} | set(seen_artists_so_far)
+                                hard_blocked_norms = {_norm_art(a) for a in hard_blocked_artists if a}
+                                reconnection_artists = [
+                                    a for a in old_artists_180d
+                                    if _norm_art(a) not in hard_blocked_norms
+                                ]
+
+                                rescue_candidates = get_reconnection_fallback_recommendations(
+                                    seed_artist=clean_seed,
+                                    needed_count=rescue_needed,
+                                    hard_blocked_artists=hard_blocked_artists,
+                                    reconnection_artists=reconnection_artists,
+                                    blocked_tracks=blocked_tracks_set,
+                                    seed_user_tracks=seed_user_tracks,
+                                    exclude_artists=seen_artists_so_far
+                                )
+                                if rescue_candidates and filter_unsaved_tracks:
+                                    existing_artists_list = [r.get('artist') for r in recs if r.get('artist')]
+                                    rescue_verified = filter_unsaved_tracks(
+                                        token_info,
+                                        rescue_candidates,
+                                        target_count=rescue_needed,
+                                        blocked_pool=hard_blocked_artists,
+                                        seed_artist=clean_seed,
+                                        existing_artists=existing_artists_list,
+                                        allow_reconnection=True,
+                                        blocked_tracks=blocked_tracks_set
+                                    )
+                                    for rv in rescue_verified:
+                                        if len(recs) < 10:
+                                            rv_art = _norm_art(rv.get('artist', ''))
+                                            if not any(_norm_art(r.get('artist', '')) == rv_art for r in recs):
+                                                recs.append(rv)
+                                                seen_artists_so_far.add(rv.get('artist', ''))
+                            except Exception as ex_rescue:
+                                print(f"Aviso en pasada de rescate (reconexión): {ex_rescue}")
                                 
                         if recs:
                             st.session_state['current_recs'] = recs
