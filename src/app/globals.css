@@ -1,0 +1,119 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-main: #0B0F19;
+  --bg-card: rgba(255, 255, 255, 0.03);
+  --bg-card-hover: rgba(255, 255, 255, 0.06);
+  --border-color: rgba(255, 255, 255, 0.08);
+  --text-main: #f4f4f5;
+  --text-sec: #a1a1aa;
+  --accent: #38bdf8;
+  --accent-alt: #c084fc;
+  --spotify-green: #1DB954;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  min-height: 100%;
+  background-color: #0B0F19;
+  color: #f4f4f5;
+}
+
+body {
+  background-color: #0B0F19;
+  background-image:
+    radial-gradient(circle at 15% 50%, rgba(192, 132, 252, 0.12) 0%, transparent 45%),
+    radial-gradient(circle at 85% 30%, rgba(56, 189, 248, 0.12) 0%, transparent 45%);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Primary capsule gradient button */
+.btn-gradient {
+  background: linear-gradient(90deg, #c084fc, #38bdf8);
+  color: #ffffff;
+  font-weight: 700;
+  border-radius: 9999px;
+  letter-spacing: 0.02em;
+  box-shadow: 0 4px 16px rgba(192, 132, 252, 0.28);
+  transition: transform 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
+}
+
+.btn-gradient:hover:not(:disabled) {
+  transform: scale(1.015);
+  box-shadow: 0 6px 22px rgba(56, 189, 248, 0.38);
+}
+
+.btn-gradient:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Glassmorphism surfaces */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.03);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 1rem;
+}
+
+/* Recommendation Card (.rec-card) */
+.rec-card {
+  position: relative;
+  background: rgba(255, 255, 255, 0.03);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 1rem;
+  padding: 1.25rem 1.35rem;
+  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
+}
+
+.rec-card:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.15);
+}
+
+.rec-reason {
+  background: rgba(255, 255, 255, 0.02);
+  border-left: 2px solid #c084fc;
+  padding: 10px 14px;
+  border-radius: 0 6px 6px 0;
+  color: #e4e4e7;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+/* Gradient KPI numbers */
+.text-gradient {
+  background: linear-gradient(90deg, #c084fc, #38bdf8);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(11, 15, 25, 0.6);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.25);
+}

@@ -379,15 +379,15 @@ def get_universal_seed_hybrid_pool(seed_artist, seed_tags, api_key, blocked_set,
     # Enriquecimiento con top 2 tracks reales (max_workers=4 en enrich_candidates_with_top_tracks)
     return enrich_candidates_with_top_tracks(merged, api_key, max_candidates=35, tracks_per_artist=2)
 
-def _extract_recommendations_list(raw_text):
+def _extract_recommendations_and_blueprint(raw_text):
     """
-    Extrae de forma robusta la lista de recomendaciones desde la respuesta JSON de Gemini,
+    Extrae de forma robusta (lista_recomendaciones, sonic_blueprint) desde la respuesta JSON de Gemini,
     soportando tanto el formato objeto {"sonic_blueprint": ..., "recommendations": [...]}
     como el formato arreglo plano [...].
     """
     cleaned = str(raw_text or "").strip()
     if not cleaned:
-        return None
+        return None, None
     parsed = None
     try:
         parsed = json.loads(cleaned)
@@ -403,18 +403,41 @@ def _extract_recommendations_list(raw_text):
             parsed = json.loads(cleaned[arr_start:arr_end + 1])
 
     if isinstance(parsed, dict):
+        blueprint = parsed.get('sonic_blueprint')
         recs_list = parsed.get('recommendations')
         if isinstance(recs_list, list):
-            return recs_list
+            return recs_list, blueprint
         for v in parsed.values():
             if isinstance(v, list):
-                return v
-        return []
+                return v, blueprint
+        return [], blueprint
     if isinstance(parsed, list):
-        return parsed
-    return None
+        return parsed, None
+    return None, None
 
-def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, seed_reference=None, **kwargs):
+
+def _extract_recommendations_list(raw_text):
+    recs, _ = _extract_recommendations_and_blueprint(raw_text)
+    return recs
+
+
+def _to_records(data):
+    """
+    Convierte de forma transparente tanto un pandas DataFrame (app.py)
+    como una lista nativa de diccionarios (FastAPI/Vercel sin pandas) a list[dict].
+    """
+    if data is None:
+        return []
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if hasattr(data, 'empty'):
+        if data.empty:
+            return []
+        if hasattr(data, 'to_dict'):
+            return data.to_dict('records')
+    return []
+
+def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, seed_reference=None, metadata_out=None, **kwargs):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         try:
@@ -436,32 +459,33 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
     ]
 
     def format_df_to_string(df, type_of_base):
-        if df is None or df.empty:
+        records = _to_records(df)
+        if not records:
             return "Ninguno"
-        n = len(df)
-        if 'obsession_score' in df.columns:
+        n = len(records)
+        if 'obsession_score' in records[0]:
             if type_of_base == "Artistas":
                 return f"Top {n} Artistas por Obsesión Reciente (Últimos 30 días): " + ", ".join([
-                    f"{r['artist_name']} (Obsession Score: {r['obsession_score']:.1f}, {int(r['play_count'])} streams en {int(r['days_active'])} días)"
-                    for _, r in df.iterrows()
+                    f"{r['artist_name']} (Obsession Score: {float(r['obsession_score']):.1f}, {int(r['play_count'])} streams en {int(r['days_active'])} días)"
+                    for r in records
                 ])
             elif type_of_base == "Canciones":
                 return f"Top {n} Canciones por Obsesión Reciente: " + ", ".join([
-                    f"\"{r['track_name']}\" de {r['artist_name']} (Score: {r['obsession_score']:.1f})"
-                    for _, r in df.iterrows()
+                    f"\"{r['track_name']}\" de {r['artist_name']} (Score: {float(r['obsession_score']):.1f})"
+                    for r in records
                 ])
             else:
                 return f"Top {n} Álbumes por Obsesión Reciente: " + ", ".join([
-                    f"\"{r['album_name']}\" de {r['artist_name']} (Score: {r['obsession_score']:.1f})"
-                    for _, r in df.iterrows()
+                    f"\"{r['album_name']}\" de {r['artist_name']} (Score: {float(r['obsession_score']):.1f})"
+                    for r in records
                 ])
         else:
             if type_of_base == "Artistas":
-                return f"Top {n} Artists: " + ", ".join(df['artist_name'].tolist())
+                return f"Top {n} Artists: " + ", ".join(str(r['artist_name']) for r in records if r.get('artist_name'))
             elif type_of_base == "Canciones":
-                return f"Top {n} Songs: " + ", ".join(df.apply(lambda row: f"\"{row['track_name']}\" by {row['artist_name']}", axis=1).tolist())
+                return f"Top {n} Songs: " + ", ".join(f"\"{r['track_name']}\" by {r['artist_name']}" for r in records)
             else:
-                return f"Top {n} Albums: " + ", ".join(df.apply(lambda row: f"\"{row['album_name']}\" by {row['artist_name']}", axis=1).tolist())
+                return f"Top {n} Albums: " + ", ".join(f"\"{r['album_name']}\" by {r['artist_name']}" for r in records)
 
     base_profile_str = format_df_to_string(top_df, base_type)
     trend_profile_str = format_df_to_string(trend_df, base_type)
@@ -721,10 +745,12 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         # Obtención y enriquecimiento de Puentes Sonoros Multi-Semilla para TODOS los motores
         lastfm_api_key = os.getenv("LASTFM_API_KEY")
         seed_artists = []
-        if trend_df is not None and not trend_df.empty:
-            seed_artists = trend_df['artist_name'].unique().tolist()
-        elif top_df is not None and not top_df.empty:
-            seed_artists = top_df['artist_name'].unique().tolist()
+        trend_records = _to_records(trend_df)
+        top_records = _to_records(top_df)
+        if trend_records:
+            seed_artists = list(dict.fromkeys(r['artist_name'] for r in trend_records if r.get('artist_name')))
+        elif top_records:
+            seed_artists = list(dict.fromkeys(r['artist_name'] for r in top_records if r.get('artist_name')))
 
         multi_seed_candidates = []
         if lastfm_api_key and seed_artists:
@@ -890,7 +916,9 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         
     try:
         text = response.text.strip()
-        data = _extract_recommendations_list(text)
+        data, blueprint = _extract_recommendations_and_blueprint(text)
+        if isinstance(metadata_out, dict) and blueprint:
+            metadata_out['sonic_blueprint'] = blueprint
         
         if data is not None:
             # FILTRO DURO EN PYTHON: Excluye todo lo escuchado en la historia y en el diario
