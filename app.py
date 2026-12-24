@@ -615,7 +615,7 @@ if page == "Estadísticas":
         ).reset_index().sort_values(by='Play_Count', ascending=False).head(50)
         top_artists['Hours_Listened'] = top_artists['Hours_Listened'].round(1)
         top_artists.rename(columns={'artist_name': 'Artist', 'Play_Count': 'Streams', 'Hours_Listened': 'Hours Listened'}, inplace=True)
-        top_artists.index = range(1, 51)
+        top_artists.index = range(1, len(top_artists) + 1)
         render_glass_table(top_artists)
 
     with tab2:
@@ -625,7 +625,7 @@ if page == "Estadísticas":
         ).reset_index().sort_values(by='Play_Count', ascending=False).head(50)
         top_songs['Hours_Listened'] = top_songs['Hours_Listened'].round(1)
         top_songs.rename(columns={'track_name': 'Song', 'artist_name': 'Artist', 'Play_Count': 'Streams', 'Hours_Listened': 'Hours Listened'}, inplace=True)
-        top_songs.index = range(1, 51)
+        top_songs.index = range(1, len(top_songs) + 1)
         render_glass_table(top_songs)
 
     with tab3:
@@ -635,8 +635,7 @@ if page == "Estadísticas":
         ).reset_index().sort_values(by='Play_Count', ascending=False).head(50)
         top_albums['Hours_Listened'] = top_albums['Hours_Listened'].round(1)
         top_albums.rename(columns={'album_name': 'Album', 'artist_name': 'Artist', 'Play_Count': 'Streams', 'Hours_Listened': 'Hours Listened'}, inplace=True)
-        top_albums.index = range(1, 51)
-        top_albums.index = range(1, 51)
+        top_albums.index = range(1, len(top_albums) + 1)
         render_glass_table(top_albums)
 
 elif page == "Diario":
@@ -965,7 +964,11 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                                     for _, r in grp.iterrows()
                                 ]
                             
-                        lista_2026 = df[df['year'] == 2026]['artist_name'].dropna().unique().tolist()
+                        try:
+                            current_year = pd.Timestamp.now('America/Santiago').year
+                        except Exception:
+                            current_year = datetime.now().year
+                        lista_current_year = df[df['year'] == current_year]['artist_name'].dropna().unique().tolist()
                         
                         # Calcular el Vector de Tendencia (Últimos 30 días) solo en modo Perfil
                         if rec_mode == "Mi Perfil y Tendencias":
@@ -1030,7 +1033,7 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                             'base_type': base_type,
                             'num_recommendations': 30,
                             'artistas_historicos': lista_historica,
-                            'artistas_2026': lista_2026,
+                            'artistas_2026': lista_current_year,
                             'trend_df': trend_df,
                             'seed_artist': seed_artist.strip() if rec_mode == "Por Artista Específico (Semilla)" else None
                         }

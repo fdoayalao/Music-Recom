@@ -301,13 +301,19 @@ def sync_recently_played_to_db(token_info):
     for item in items:
         played_at_iso = item['played_at']
         track = item['track']
-        ts = pd.to_datetime(played_at_iso).strftime('%Y-%m-%d %H:%M:%S+00:00')
+        dt_utc = pd.to_datetime(played_at_iso, utc=True)
+        ts = dt_utc.strftime('%Y-%m-%d %H:%M:%S+00:00')
+        try:
+            # Asignar año según hora local de Chile para que el conteo del año nuevo parta exactamente el 1 de enero a las 00:00
+            local_year = dt_utc.tz_convert('America/Santiago').year
+        except Exception:
+            local_year = dt_utc.year
         if min_ts is None or ts < min_ts:
             min_ts = ts
             
         parsed_items.append({
             'ts': ts,
-            'year': pd.to_datetime(played_at_iso).year,
+            'year': local_year,
             'ms_played': track['duration_ms'],
             'minutes_played': track['duration_ms'] / 60000.0,
             'hours_played': track['duration_ms'] / 3600000.0,
