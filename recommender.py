@@ -305,6 +305,80 @@ def get_lastfm_single_seed_candidates(seed_artist, api_key, blocked_set, limit=5
     candidates.sort(key=lambda x: x['affinity_score'], reverse=True)
     return candidates[:limit]
 
+GENERIC_LASTFM_TAGS = {
+    'pop', 'rock', 'latin', 'seen live', 'male vocalists', 'female vocalists',
+    'singer-songwriter', 'american', 'british', 'uk', 'usa', 'spanish',
+    'mexican', 'french', 'japanese', 'brazilian', 'favorites', 'favourites',
+    'music', '80s', '90s', '00s', '70s', '60s', '2000s', '2010s', '2020s',
+    'alternative', 'indie', 'electronic', 'love', 'awesome', 'beautiful'
+}
+
+def get_universal_seed_hybrid_pool(seed_artist, seed_tags, api_key, blocked_set, target_size=38):
+    """
+    Construye un pool híbrido pre-filtrado (0 reproducciones) exclusivo para
+    Explorador Universal en Modo Semilla combinando:
+    - Fuente A: artist.getsimilar (limit=150)
+    - Fuente B: tag.gettopartists (limit=40 por cada uno de los 2-3 micro-tags más específicos)
+    Enriquece los mejores 30-35 sobrevivientes con sus 2 tracks más scrobbleados (max_workers=4).
+    """
+    seen_norms = set()
+    source_a = []
+    source_b = []
+
+    # Fuente A: artist.getsimilar (limit=150)
+    try:
+        url_sim = f"http://ws.audioscrobbler.com/2.0/?method=artist.getsimilar&artist={requests.utils.quote(seed_artist)}&api_key={api_key}&format=json&limit=150"
+        resp = requests.get(url_sim, timeout=8)
+        if resp.status_code == 200:
+            for sim in resp.json().get('similarartists', {}).get('artist', []):
+                name = sim.get('name')
+                if not name:
+                    continue
+                norm = normalize_name(name)
+                if not norm or norm in seen_norms:
+                    continue
+                if is_seed_conflict(name, seed_artist) or is_artist_blocked(name, blocked_set):
+                    continue
+                seen_norms.add(norm)
+                source_a.append({'name': name, 'source': 'similar'})
+    except Exception as e:
+        print(f"Aviso Fuente A (getsimilar) para '{seed_artist}': {e}")
+
+    # Fuente B: tag.gettopartists (2-3 micro-tags específicos, limit=40 c/u)
+    specific_tags = [
+        t for t in (seed_tags or [])
+        if t and t.strip().lower() not in GENERIC_LASTFM_TAGS
+    ][:3]
+    for tag in specific_tags:
+        try:
+            url_tag = f"http://ws.audioscrobbler.com/2.0/?method=tag.gettopartists&tag={requests.utils.quote(tag)}&api_key={api_key}&format=json&limit=40"
+            resp = requests.get(url_tag, timeout=6)
+            if resp.status_code == 200:
+                for art in resp.json().get('topartists', {}).get('artist', []):
+                    name = art.get('name')
+                    if not name:
+                        continue
+                    norm = normalize_name(name)
+                    if not norm or norm in seen_norms:
+                        continue
+                    if is_seed_conflict(name, seed_artist) or is_artist_blocked(name, blocked_set):
+                        continue
+                    seen_norms.add(norm)
+                    source_b.append({'name': name, 'source': f'tag:{tag}'})
+        except Exception as e:
+            print(f"Aviso Fuente B (tag '{tag}') para '{seed_artist}': {e}")
+
+    # Balanceo entre Fuente A y Fuente B (~35-40 candidatos)
+    half = target_size // 2
+    merged = source_a[:half] + source_b[:half]
+    if len(merged) < target_size:
+        merged += source_a[half:half + (target_size - len(merged))]
+    if len(merged) < target_size:
+        merged += source_b[half:half + (target_size - len(merged))]
+
+    # Enriquecimiento con top 2 tracks reales (max_workers=4 en enrich_candidates_with_top_tracks)
+    return enrich_candidates_with_top_tracks(merged, api_key, max_candidates=35, tracks_per_artist=2)
+
 def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, **kwargs):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -535,11 +609,40 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
             default_badge = "[CRÉDITOS / ESTUDIO]"
 
         else: # Universal / Explorador Universal
+            universal_pool_block = ""
+            if lastfm_api_key:
+                hybrid_cands = get_universal_seed_hybrid_pool(
+                    seed_artist,
+                    seed_profile.get('tags', []),
+                    lastfm_api_key,
+                    blocked_pool,
+                    target_size=38
+                )
+                if hybrid_cands:
+                    pool_lines = []
+                    for hc in hybrid_cands:
+                        t_list = hc.get('top_tracks', [])
+                        tracks_fmt = ", ".join(t_list) if t_list else "Track oficial de estudio"
+                        pool_lines.append(f"- {hc['name']} | Tracks canónicos: [{tracks_fmt}]")
+                    universal_pool_block = (
+                        "\n[POOL DE CANDIDATOS REALES PRE-VERIFICADOS (0 REPRODUCCIONES)]:\n"
+                        + "\n".join(pool_lines)
+                        + "\n\nREGLA DE SELECCIÓN 70/30 CON POOL PRE-VERIFICADO:\n"
+                        "Tienes una lista de candidatos reales con 0 reproducciones y sus canciones en catálogo. "
+                        "Evalúalos estrictamente bajo las 3 dimensiones de Arquitectura Sonora, usando las canciones favoritas "
+                        "del usuario de la semilla (seed_user_tracks) como brújula exacta. DESCARTA sin piedad cualquier candidato "
+                        "del pool que esté ahí solo por idioma, país o época pero no comparta la producción, armonía o groove. "
+                        "Selecciona preferentemente de ese pool usando sus tracks verificados (puedes proponer otro track de estudio "
+                        "exacto del mismo artista si encaja mejor con la era). Si menos de 10 candidatos del pool cumplen el estándar "
+                        "sonoro exacto, completa los espacios faltantes con tu propio criterio global.\n"
+                    )
+
             persona = f"""
             Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio.
             Enfoque: EXPLORACIÓN UNIVERSAL Y ARQUITECTURA SONORA alrededor de {seed_artist}.
             {sonic_architecture_rule}
             {grounding_intro}
+            {universal_pool_block}
             ANÁLISIS OBLIGATORIO EN 3 DIMENSIONES DE ARQUITECTURA SONORA:
             1. INSTRUMENTACIÓN, ARMONÍA Y TIMBRES: Deconstruye el sonido y producción de estudio real de {seed_artist} (ej: arreglos de metales/cuerdas, teclados vintage Rhodes/DX7/sintetizadores analógicos, guitarras rítmicas/chorus, líneas de bajo funk/groove, riqueza armónica jazz/pop/bolero, baterías de estudio).
             2. RITMO, TEMPO Y GROOVE: Captura la cadencia exacta (ej: groove sophisti-pop/city pop, funk elegante, balada orquestal, West Coast AOR, downtempo, síncopas neo-soul).

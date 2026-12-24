@@ -656,10 +656,25 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
         if seed_artist and any(is_seed_conflict(art.get('name', ''), seed_artist) for art in track_artists):
             continue
             
-        # Escudo Historial: ¿Participa algún artista bloqueado en historial o guardados?
-        # Bloquea colaboraciones y supergrupos (ej. Silk Sonic -> Bruno Mars + Anderson .Paak)
-        if norm_blocked_pool and any(is_artist_blocked(art.get('name', ''), norm_blocked_pool) for art in track_artists):
-            continue
+        # Escudo Historial afinado:
+        # 1) Siempre bloquear si el artista principal (track_artists[0]) está en blocked_pool.
+        # 2) En artistas secundarios (track_artists[1:]), no descartar solo por un músico de sesión/productor
+        #    conocido, SALVO que formen un dúo/supergrupo explícito ya bloqueado en historial.
+        if norm_blocked_pool and track_artists:
+            primary_name = track_artists[0].get('name', '')
+            if is_artist_blocked(primary_name, norm_blocked_pool):
+                continue
+            secondary_names = [art.get('name', '') for art in track_artists[1:] if art.get('name')]
+            if secondary_names:
+                explicit_duo_blocked = any(
+                    normalize_name(f"{primary_name} {sec}") in norm_blocked_pool
+                    or normalize_name(f"{sec} {primary_name}") in norm_blocked_pool
+                    for sec in secondary_names
+                )
+                blocked_sec_count = sum(1 for sec in secondary_names if is_artist_blocked(sec, norm_blocked_pool))
+                supergroup_blocked = (len(secondary_names) >= 2 and blocked_sec_count >= 2)
+                if explicit_duo_blocked or supergroup_blocked:
+                    continue
             
         primary_sp_artist = track_artists[0]['name'] if track_artists else cand_info.get('artist', '')
         primary_sp_norm = normalize_name(primary_sp_artist)
