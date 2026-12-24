@@ -822,6 +822,7 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
         trend_df = None
         base_type = "Artistas"
         seed_artist = ""
+        seed_reference = ""
         cols_to_show = []
         n_selection = 15
         
@@ -857,11 +858,19 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                         
                     top_n.index = range(1, len(top_n) + 1)
                 else:
-                    seed_artist = st.text_input(
-                        "Artista Semilla / Referencia:",
-                        placeholder="Ej: Tom Misch, Khruangbin, Men I Trust, BADBADNOTGOOD, Jordan Rakei...",
-                        help="Ingresa el nombre de cualquier artista para descubrir 10 canciones afines a su sonido que nunca hayas escuchado."
-                    )
+                    sub_s1, sub_s2 = st.columns(2)
+                    with sub_s1:
+                        seed_artist = st.text_input(
+                            "Artista Semilla:",
+                            placeholder="Ej: Tom Misch, Luis Miguel, Men I Trust...",
+                            help="Ingresa el nombre de cualquier artista para descubrir 10 canciones afines a su sonido que nunca hayas escuchado."
+                        )
+                    with sub_s2:
+                        seed_reference = st.text_input(
+                            "Disco o canción (opcional):",
+                            placeholder="Ej: Aries, Suave...",
+                            help="Opcional. Ancla la recomendación a la producción, era y groove exactos de un álbum o canción puntual de este artista."
+                        )
             
             with col_in2:
                 motor_options = {
@@ -1032,6 +1041,9 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                             rec_kwargs['confirmed_hits'] = confirmed_hits
                         if 'seed_user_tracks' in sig.parameters or has_kwargs:
                             rec_kwargs['seed_user_tracks'] = seed_user_tracks
+                        clean_seed_ref = seed_reference.strip() or None if rec_mode == "Por Artista Específico (Semilla)" else None
+                        if 'seed_reference' in sig.parameters or has_kwargs:
+                            rec_kwargs['seed_reference'] = clean_seed_ref
                             
                         candidates = get_recommendations(**rec_kwargs)
                         
@@ -1188,7 +1200,8 @@ else:  # Recomendador (incluye fallback seguro para sesiones previas)
                                     reconnection_artists=reconnection_artists,
                                     blocked_tracks=blocked_tracks_set,
                                     seed_user_tracks=seed_user_tracks,
-                                    exclude_artists=seen_artists_so_far
+                                    exclude_artists=seen_artists_so_far,
+                                    seed_reference=clean_seed_ref
                                 )
                                 if rescue_candidates and filter_unsaved_tracks:
                                     existing_artists_list = [r.get('artist') for r in recs if r.get('artist')]

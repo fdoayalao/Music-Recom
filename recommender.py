@@ -379,7 +379,42 @@ def get_universal_seed_hybrid_pool(seed_artist, seed_tags, api_key, blocked_set,
     # Enriquecimiento con top 2 tracks reales (max_workers=4 en enrich_candidates_with_top_tracks)
     return enrich_candidates_with_top_tracks(merged, api_key, max_candidates=35, tracks_per_artist=2)
 
-def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, **kwargs):
+def _extract_recommendations_list(raw_text):
+    """
+    Extrae de forma robusta la lista de recomendaciones desde la respuesta JSON de Gemini,
+    soportando tanto el formato objeto {"sonic_blueprint": ..., "recommendations": [...]}
+    como el formato arreglo plano [...].
+    """
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return None
+    parsed = None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        obj_start, obj_end = cleaned.find('{'), cleaned.rfind('}')
+        arr_start, arr_end = cleaned.find('['), cleaned.rfind(']')
+        if obj_start != -1 and obj_end != -1 and (arr_start == -1 or obj_start < arr_start):
+            try:
+                parsed = json.loads(cleaned[obj_start:obj_end + 1])
+            except Exception:
+                parsed = None
+        if parsed is None and arr_start != -1 and arr_end != -1:
+            parsed = json.loads(cleaned[arr_start:arr_end + 1])
+
+    if isinstance(parsed, dict):
+        recs_list = parsed.get('recommendations')
+        if isinstance(recs_list, list):
+            return recs_list
+        for v in parsed.values():
+            if isinstance(v, list):
+                return v
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    return None
+
+def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, seed_reference=None, **kwargs):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         try:
@@ -457,6 +492,7 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
                 exclude_list_clean.append(str(a).strip())
 
     seed_artist = (seed_artist or kwargs.get('seed_artist') or "").strip()
+    seed_reference = (seed_reference or kwargs.get('seed_reference') or "").strip() or None
     if seed_artist:
         blocked_pool.add(normalize_name(seed_artist))
 
@@ -484,6 +520,15 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
         top_tracks_txt = ", ".join(f'"{t}"' for t in seed_profile.get('top_tracks', [])) if seed_profile.get('top_tracks') else "Singles oficiales del artista"
         peers_txt = ", ".join(seed_profile.get('similar_peers', [])) if seed_profile.get('similar_peers') else ""
         
+        seed_anchor_block = ""
+        if seed_reference:
+            seed_anchor_block = (
+                f"\n[ANCLA DE PRODUCCIÓN PRIORITARIA (OBLIGATORIA)]\n"
+                f"El usuario especificó la referencia exacta: \"{seed_reference}\" de {seed_artist}.\n"
+                f"Esta obra/canción tiene MÁXIMA PRIORIDAD sobre la discografía general del artista y sobre cualquier etiqueta demográfica o cultural.\n"
+                f"Apunta exactamente a la instrumentación, arreglos, tempo/groove y mezcla de \"{seed_reference}\", ignorando otras etapas incompatibles del artista.\n"
+            )
+
         user_tracks_block = ""
         if seed_user_tracks:
             formatted_ut = ", ".join([
@@ -497,7 +542,7 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
 
         peers_line = f"- Pares de co-escucha en Last.fm (filtrar críticamente por arquitectura sonora): {peers_txt}\n" if (engine == "Last.fm" and peers_txt) else ""
 
-        grounding_block = f"""
+        grounding_block = f"""{seed_anchor_block}
 [RADIOGRAFÍA Y CONTEXTO SONORO DE LA SEMILLA]:
 - Artista Semilla: {seed_artist}
 {user_tracks_block}- Contexto / Integrantes / Origen: {bio_txt if bio_txt else f'Proyecto musical de {seed_artist}'}
@@ -782,6 +827,34 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
     """
         profile_header = "Mis preferencias y obsesiones actuales son:"
 
+    if engine == "Universal":
+        output_schema_block = f"""
+    Devuelve la salida ESTRICTAMENTE como un objeto JSON con exactamente estas dos claves (llena primero "sonic_blueprint" para fijar la arquitectura de estudio antes de elegir los temas):
+    {{
+      "sonic_blueprint": "Ficha técnica de estudio de la referencia exacta o de los tracks favoritos del usuario (instrumentación, metales/cuerdas, bajo, teclados, groove y época de producción), omitiendo nacionalidad y clichés comerciales.",
+      "recommendations": [
+        {{
+          "artist": "El nombre del artista.",
+          "item": "El nombre de la canción.",
+          "reason": "Una explicación detallada en español basada en tu rol. Ejemplo: {reason_example}",
+          "badge": "Una etiqueta visual. Elige la más pertinente: {default_badge}, [NUEVO DESCUBRIMIENTO], [RECONEXIÓN] o [LADO B / CRÉDITOS]."
+        }}
+      ]
+    }}
+
+    Do not output any markdown formatting like ```json or anything else. Just the raw JSON object.
+    """
+    else:
+        output_schema_block = f"""
+    Devuelve la salida ESTRICTAMENTE como un JSON array de objetos con las siguientes claves:
+    - "artist": El nombre del artista.
+    - "item": El nombre de la canción.
+    - "reason": Una explicación detallada en español basada en tu rol. Ejemplo: "{reason_example}"
+    - "badge": Una etiqueta visual. Elige la más pertinente: "{default_badge}", "[NUEVO DESCUBRIMIENTO]", "[RECONEXIÓN]" o "[LADO B / CRÉDITOS]".
+    
+    Do not output any markdown formatting like ```json or anything else. Just the raw JSON array.
+    """
+
     prompt = f"""
     {persona}
     {profile_sonic_block}
@@ -792,14 +865,7 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
     Con base en estas reglas, genera una lista de 30 recomendaciones musicales candidatas altamente relevantes. Genera un pool amplio para que el sistema valide la existencia en streaming.
     
     IMPORTANTE: Siempre recomienda una canción específica en el campo 'item'.
-    
-    Devuelve la salida ESTRICTAMENTE como un JSON array de objetos con las siguientes claves:
-    - "artist": El nombre del artista.
-    - "item": El nombre de la canción.
-    - "reason": Una explicación detallada en español basada en tu rol. Ejemplo: "{reason_example}"
-    - "badge": Una etiqueta visual. Elige la más pertinente: "{default_badge}", "[NUEVO DESCUBRIMIENTO]", "[RECONEXIÓN]" o "[LADO B / CRÉDITOS]".
-    
-    Do not output any markdown formatting like ```json or anything else. Just the raw JSON array.
+    {output_schema_block}
     """
     
     response = None
@@ -824,13 +890,9 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         
     try:
         text = response.text.strip()
-        start_idx = text.find('[')
-        end_idx = text.rfind(']')
+        data = _extract_recommendations_list(text)
         
-        if start_idx != -1 and end_idx != -1:
-            json_str = text[start_idx:end_idx+1]
-            data = json.loads(json_str)
-            
+        if data is not None:
             # FILTRO DURO EN PYTHON: Excluye todo lo escuchado en la historia y en el diario
             filtered_data = []
             seen_artists_in_batch = set()
@@ -892,11 +954,8 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
                             )
                             r2 = m_obj.generate_content(top_up_prompt)
                             if r2 and r2.text:
-                                t2 = r2.text.strip()
-                                s2 = t2.find('[')
-                                e2 = t2.rfind(']')
-                                if s2 != -1 and e2 != -1:
-                                    d2 = json.loads(t2[s2:e2+1])
+                                d2 = _extract_recommendations_list(r2.text)
+                                if d2:
                                     for rec2 in d2:
                                         raw_a2 = str(rec2.get('artist', '')).strip()
                                         if not raw_a2:
@@ -944,7 +1003,8 @@ def get_reconnection_fallback_recommendations(
     reconnection_artists,
     blocked_tracks,
     seed_user_tracks=None,
-    exclude_artists=None
+    exclude_artists=None,
+    seed_reference=None
 ):
     """
     Pasada de Rescate Condicional (Tiered Fallback) exclusiva para Explorador Universal (Modo Semilla).
@@ -1056,6 +1116,16 @@ def get_reconnection_fallback_recommendations(
     already_excluded_str = ", ".join(list(exclude_artists or [])[:45]) if exclude_artists else "Ninguno"
     request_pool_size = max(rescue_slots * 4, 12)
 
+    seed_ref_clean = (seed_reference or "").strip()
+    seed_anchor_rescue = ""
+    if seed_ref_clean:
+        seed_anchor_rescue = (
+            f"\n[ANCLA DE PRODUCCIÓN PRIORITARIA (OBLIGATORIA)]\n"
+            f"El usuario especificó la referencia exacta: \"{seed_ref_clean}\" de {seed_artist}.\n"
+            f"Esta obra/canción tiene MÁXIMA PRIORIDAD sobre la discografía general del artista y sobre cualquier etiqueta demográfica o cultural.\n"
+            f"Apunta exactamente a la instrumentación, arreglos, tempo/groove y mezcla de \"{seed_ref_clean}\", ignorando otras etapas incompatibles del artista.\n"
+        )
+
     prompt = f"""
     Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio ejecutando una PASADA DE RESCATE DE ALTA PRECISIÓN para completar {rescue_slots} espacios faltantes alrededor de {seed_artist}.
 
@@ -1065,7 +1135,7 @@ def get_reconnection_fallback_recommendations(
       2. Ritmo, tempo y groove.
       3. Tratamiento vocal y atmósfera de grabación.
     - VETO ESTRICTO DE INCOHERENCIA: PROHIBIDO recomendar reggaetón, trap, pop urbano moderno, cumbia o rancheras/mariachi cuando la semilla es sophisti-pop, city pop, funk/boogie, soul, jazz-pop o bolero orquestal.
-
+    {seed_anchor_rescue}
     [CONTEXTO DE LA SEMILLA]:
     - Artista Semilla: {seed_artist}
     {user_tracks_block}- Contexto: {bio_txt if bio_txt else f'Proyecto musical de {seed_artist}'}
