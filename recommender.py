@@ -1032,16 +1032,25 @@ def get_reconnection_fallback_recommendations(
     blocked_tracks,
     seed_user_tracks=None,
     exclude_artists=None,
-    seed_reference=None
+    seed_reference=None,
+    engine="Universal",
+    top_df=None,
+    trend_df=None,
+    base_type="Artistas"
 ):
     """
-    Pasada de Rescate Condicional (Tiered Fallback) exclusiva para Explorador Universal (Modo Semilla).
+    Pasada de Rescate Condicional (Tiered Fallback) para los 4 motores
+    (Universal, Last.fm, RYM, Discogs), tanto en Modo Semilla como en Modo Perfil y Tendencias.
     Se activa ÚNICAMENTE cuando el pipeline estricto de 0 plays devuelve < 10 canciones verificadas.
     Completa hasta min(needed_count, 3) canciones permitiendo artistas de `reconnection_artists`
     (sin escuchar en >= 180 días) o artistas nuevos, exigiendo SIEMPRE 0 reproducciones en `blocked_tracks`.
     """
     seed_artist = (seed_artist or "").strip()
-    if not seed_artist:
+    top_records = _to_records(top_df)
+    trend_records = _to_records(trend_df)
+    is_seed_mode = bool(seed_artist)
+
+    if not is_seed_mode and not top_records and not trend_records:
         return []
 
     rescue_slots = max(1, min(int(needed_count or 1), 3))
@@ -1066,15 +1075,24 @@ def get_reconnection_fallback_recommendations(
         'gemini-3.1-flash-lite'
     ]
 
-    # 1. Normalizar hard_blocked_pool (últimos 180 días + saved_recommendations + semilla + vistos en tanda)
+    # 1. Normalizar hard_blocked_pool (últimos 180 días + saved_recommendations + semilla/perfil + vistos)
     hard_blocked_pool = set()
-    for a in list(hard_blocked_artists or []) + list(exclude_artists or []):
+    profile_seed_artists = []
+    if not is_seed_mode:
+        for rec_list in (trend_records, top_records):
+            for r in rec_list:
+                an = r.get('artist_name')
+                if an and an not in profile_seed_artists:
+                    profile_seed_artists.append(an)
+
+    for a in list(hard_blocked_artists or []) + list(exclude_artists or []) + profile_seed_artists:
         if a:
             na = normalize_name(a)
             if na:
                 hard_blocked_pool.add(na)
             hard_blocked_pool.update(get_artist_variations(a))
-    hard_blocked_pool.add(normalize_name(seed_artist))
+    if seed_artist:
+        hard_blocked_pool.add(normalize_name(seed_artist))
 
     reconnection_norm_set = set()
     for a in (reconnection_artists or []):
@@ -1098,82 +1116,158 @@ def get_reconnection_fallback_recommendations(
         if ct:
             blocked_track_norms.add(ct)
 
-    # 3. Contexto de semilla + brújula seed_user_tracks + mini-pool de reconexión
+    # 3. Contexto y pool de rescate adaptado a Modo Semilla vs Modo Perfil y Tendencias
     lastfm_api_key = os.getenv("LASTFM_API_KEY")
-    seed_profile = profile_seed_artist(seed_artist, lastfm_api_key) if lastfm_api_key else {}
-    bio_txt = seed_profile.get('bio', '')
-    tags_txt = ", ".join(seed_profile.get('tags', [])) if seed_profile.get('tags') else "No especificado"
-
-    user_tracks_block = ""
-    if seed_user_tracks:
-        formatted_ut = ", ".join([
-            f'"{ut["track"]}" (Álbum: {ut["album"]}, {ut["plays"]} escuchas)' if ut.get("album") else f'"{ut["track"]}" ({ut["plays"]} escuchas)'
-            for ut in seed_user_tracks[:12]
-        ])
-        user_tracks_block = (
-            f"- CANCIONES Y ÁLBUMES QUE EL USUARIO REALMENTE ESCUCHA DE {seed_artist} "
-            f"(BRÚJULA ABSOLUTA DE ARQUITECTURA SONORA): {formatted_ut}\n"
-        )
-
     reconnection_pool_block = ""
-    if lastfm_api_key:
-        fallback_cands = get_universal_seed_hybrid_pool(
-            seed_artist,
-            seed_profile.get('tags', []),
-            lastfm_api_key,
-            hard_blocked_pool,
-            target_size=24
-        )
-        pool_lines = []
-        for fc in fallback_cands:
-            fc_norm = normalize_name(fc['name'])
-            tag_origin = "RECONEXIÓN +6 MESES" if fc_norm in reconnection_norm_set else "INÉDITO"
-            unheard_tracks = [
-                trk for trk in fc.get('top_tracks', [])
-                if normalize_name(trk) not in blocked_track_norms and _clean_track_key(trk) not in blocked_track_norms
-            ]
-            tracks_fmt = ", ".join(unheard_tracks) if unheard_tracks else "Elegir Lado B / corte profundo inédito de estudio"
-            pool_lines.append(f"- {fc['name']} ({tag_origin}) | Tracks sugeridos: [{tracks_fmt}]")
-        if pool_lines:
-            reconnection_pool_block = (
-                "\n[POOL DE RESCATE PRE-FILTRADO (SOLO ARTISTAS >= 6 MESES SIN ESCUCHAR O NUEVOS)]:\n"
-                + "\n".join(pool_lines)
-                + "\n"
+    seed_anchor_rescue = ""
+    context_block = ""
+    target_label = seed_artist if is_seed_mode else f"tu Perfil ({base_type}) y Tendencias Recientes"
+
+    if is_seed_mode:
+        seed_profile = profile_seed_artist(seed_artist, lastfm_api_key) if lastfm_api_key else {}
+        bio_txt = seed_profile.get('bio', '')
+        tags_txt = ", ".join(seed_profile.get('tags', [])) if seed_profile.get('tags') else "No especificado"
+
+        user_tracks_block = ""
+        if seed_user_tracks:
+            formatted_ut = ", ".join([
+                f'"{ut["track"]}" (Álbum: {ut["album"]}, {ut["plays"]} escuchas)' if ut.get("album") else f'"{ut["track"]}" ({ut["plays"]} escuchas)'
+                for ut in seed_user_tracks[:12]
+            ])
+            user_tracks_block = (
+                f"- CANCIONES Y ÁLBUMES QUE EL USUARIO REALMENTE ESCUCHA DE {seed_artist} "
+                f"(BRÚJULA ABSOLUTA DE ARQUITECTURA SONORA): {formatted_ut}\n"
             )
+
+        seed_ref_clean = (seed_reference or "").strip()
+        if seed_ref_clean:
+            seed_anchor_rescue = (
+                f"\n[ANCLA DE PRODUCCIÓN PRIORITARIA (OBLIGATORIA)]\n"
+                f"El usuario especificó la referencia exacta: \"{seed_ref_clean}\" de {seed_artist}.\n"
+                f"Esta obra/canción tiene MÁXIMA PRIORIDAD sobre la discografía general del artista y sobre cualquier etiqueta demográfica o cultural.\n"
+                f"Apunta exactamente a la instrumentación, arreglos, tempo/groove y mezcla de \"{seed_ref_clean}\", ignorando otras etapas incompatibles del artista.\n"
+            )
+
+        context_block = f"""
+    [CONTEXTO DE LA SEMILLA]:
+    - Artista Semilla: {seed_artist}
+    {user_tracks_block}- Contexto: {bio_txt if bio_txt else f'Proyecto musical de {seed_artist}'}
+    - Referencia de Etiquetas: {tags_txt}
+        """
+
+        if lastfm_api_key:
+            if engine == "Last.fm":
+                raw_sim = get_lastfm_single_seed_candidates(seed_artist, lastfm_api_key, hard_blocked_pool, limit=30)
+                fallback_cands = enrich_candidates_with_top_tracks(raw_sim, lastfm_api_key, max_candidates=24, tracks_per_artist=2)
+            else:
+                fallback_cands = get_universal_seed_hybrid_pool(
+                    seed_artist,
+                    seed_profile.get('tags', []),
+                    lastfm_api_key,
+                    hard_blocked_pool,
+                    target_size=24
+                )
+            pool_lines = []
+            for fc in fallback_cands:
+                fc_norm = normalize_name(fc['name'])
+                tag_origin = "RECONEXIÓN +6 MESES" if fc_norm in reconnection_norm_set else "INÉDITO"
+                unheard_tracks = [
+                    trk for trk in fc.get('top_tracks', [])
+                    if normalize_name(trk) not in blocked_track_norms and _clean_track_key(trk) not in blocked_track_norms
+                ]
+                tracks_fmt = ", ".join(unheard_tracks) if unheard_tracks else "Elegir Lado B / corte profundo inédito de estudio"
+                pool_lines.append(f"- {fc['name']} ({tag_origin}) | Tracks sugeridos: [{tracks_fmt}]")
+            if pool_lines:
+                reconnection_pool_block = (
+                    "\n[POOL DE RESCATE PRE-FILTRADO (SOLO ARTISTAS >= 6 MESES SIN ESCUCHAR O NUEVOS)]:\n"
+                    + "\n".join(pool_lines)
+                    + "\n"
+                )
+    else:
+        def _fmt_profile_recs(recs_list, is_trend=False):
+            if not recs_list:
+                return "Ninguno"
+            if is_trend:
+                if base_type == "Canciones":
+                    return ", ".join(f'"{r.get("track_name", "")}" de {r.get("artist_name", "")}' for r in recs_list)
+                if base_type == "Álbumes":
+                    return ", ".join(f'"{r.get("album_name", "")}" de {r.get("artist_name", "")}' for r in recs_list)
+                return ", ".join(f'{r.get("artist_name", "")} (Score: {float(r.get("obsession_score", 0)):.1f})' for r in recs_list)
+            if base_type == "Canciones":
+                return ", ".join(f'"{r.get("track_name", "")}" by {r.get("artist_name", "")}' for r in recs_list)
+            if base_type == "Álbumes":
+                return ", ".join(f'"{r.get("album_name", "")}" by {r.get("artist_name", "")}' for r in recs_list)
+            return ", ".join(str(r.get("artist_name", "")) for r in recs_list if r.get("artist_name"))
+
+        context_block = f"""
+    [PERFIL FUNDAMENTAL DEL USUARIO ({base_type})]:
+    {_fmt_profile_recs(top_records, is_trend=False)}
+
+    [OBSESIÓN RECIENTE (ÚLTIMOS 30 DÍAS)]:
+    {_fmt_profile_recs(trend_records, is_trend=True)}
+        """
+
+        if lastfm_api_key and profile_seed_artists:
+            raw_multi = get_lastfm_multi_seed_candidates(
+                profile_seed_artists,
+                lastfm_api_key,
+                hard_blocked_pool,
+                limit=30
+            )
+            fallback_cands = enrich_candidates_with_top_tracks(
+                raw_multi,
+                lastfm_api_key,
+                max_candidates=24,
+                tracks_per_artist=2
+            )
+            pool_lines = []
+            for fc in fallback_cands:
+                fc_norm = normalize_name(fc['name'])
+                tag_origin = "RECONEXIÓN +6 MESES" if fc_norm in reconnection_norm_set else "INÉDITO"
+                seeds_str = ", ".join(fc.get('seeds', []))
+                unheard_tracks = [
+                    trk for trk in fc.get('top_tracks', [])
+                    if normalize_name(trk) not in blocked_track_norms and _clean_track_key(trk) not in blocked_track_norms
+                ]
+                tracks_fmt = ", ".join(unheard_tracks) if unheard_tracks else "Elegir Lado B / corte profundo inédito de estudio"
+                bridge_txt = f" | Puente con [{seeds_str}]" if seeds_str else ""
+                pool_lines.append(f"- {fc['name']} ({tag_origin}{bridge_txt}) | Tracks sugeridos: [{tracks_fmt}]")
+            if pool_lines:
+                reconnection_pool_block = (
+                    "\n[POOL DE RESCATE MULTI-SEMILLA LAST.FM (SOLO ARTISTAS >= 6 MESES SIN ESCUCHAR O NUEVOS)]:\n"
+                    + "\n".join(pool_lines)
+                    + "\n"
+                )
+
+    engine_focus_map = {
+        "Last.fm": "MOTOR RED LAST.FM: Prioriza los puentes de afinidad real de audiencia/escena presentes en el pool de Last.fm filtrando rigurosamente por arquitectura sonora.",
+        "RYM": "MOTOR NICHO CRÍTICO (RYM): Prioriza proyectos con aclamación crítica (rating > 3.65 en RYM), microgéneros profundos y discos de culto.",
+        "Discogs": "MOTOR CRÉDITOS Y ESTUDIO (DISCOGS): Prioriza conexiones técnicas por productores, arreglistas, ingenieros de mezcla, sellos independientes o músicos de sesión.",
+        "Universal": "MOTOR EXPLORADOR UNIVERSAL: Síntesis global de arquitectura sonora, producción de estudio, armonía, groove y arreglos.",
+    }
+    engine_focus_str = engine_focus_map.get(engine, engine_focus_map["Universal"])
 
     already_excluded_str = ", ".join(list(exclude_artists or [])[:45]) if exclude_artists else "Ninguno"
     request_pool_size = max(rescue_slots * 4, 12)
 
-    seed_ref_clean = (seed_reference or "").strip()
-    seed_anchor_rescue = ""
-    if seed_ref_clean:
-        seed_anchor_rescue = (
-            f"\n[ANCLA DE PRODUCCIÓN PRIORITARIA (OBLIGATORIA)]\n"
-            f"El usuario especificó la referencia exacta: \"{seed_ref_clean}\" de {seed_artist}.\n"
-            f"Esta obra/canción tiene MÁXIMA PRIORIDAD sobre la discografía general del artista y sobre cualquier etiqueta demográfica o cultural.\n"
-            f"Apunta exactamente a la instrumentación, arreglos, tempo/groove y mezcla de \"{seed_ref_clean}\", ignorando otras etapas incompatibles del artista.\n"
-        )
-
     prompt = f"""
-    Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio ejecutando una PASADA DE RESCATE DE ALTA PRECISIÓN para completar {rescue_slots} espacios faltantes alrededor de {seed_artist}.
+    Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio ejecutando una PASADA DE RESCATE DE ALTA PRECISIÓN para completar {rescue_slots} espacios faltantes para {target_label}.
+    {engine_focus_str}
 
     PRINCIPIO RECTOR — ARQUITECTURA SONORA POR ENCIMA DE ETIQUETAS SUPERFICIALES:
     - Evalúa estrictamente bajo las 3 dimensiones de Arquitectura Sonora:
       1. Instrumentación, armonía y timbres de estudio.
       2. Ritmo, tempo y groove.
       3. Tratamiento vocal y atmósfera de grabación.
-    - VETO ESTRICTO DE INCOHERENCIA: PROHIBIDO recomendar reggaetón, trap, pop urbano moderno, cumbia o rancheras/mariachi cuando la semilla es sophisti-pop, city pop, funk/boogie, soul, jazz-pop o bolero orquestal.
+    - VETO ESTRICTO DE INCOHERENCIA: PROHIBIDO recomendar reggaetón, trap, pop urbano moderno, cumbia o rancheras/mariachi cuando el perfil/semilla apunta a sophisti-pop, city pop, funk/boogie, soul, rock, indie, jazz-pop o bolero orquestal.
     {seed_anchor_rescue}
-    [CONTEXTO DE LA SEMILLA]:
-    - Artista Semilla: {seed_artist}
-    {user_tracks_block}- Contexto: {bio_txt if bio_txt else f'Proyecto musical de {seed_artist}'}
-    - Referencia de Etiquetas: {tags_txt}
+    {context_block}
     {reconnection_pool_block}
 
     REGLAS ESTRICTAS DE ESTA PASADA DE RESCATE:
-    1. Puedes elegir artistas que el usuario NO ha escuchado en los últimos 6 meses (marcados como RECONEXIÓN +6 MESES en el pool o de tu conocimiento global que encajen perfecto con la arquitectura sonora de {seed_artist}) O artistas nuevos aún no propuestos.
+    1. Puedes elegir artistas que el usuario NO ha escuchado en los últimos 6 meses (marcados como RECONEXIÓN +6 MESES en el pool o de tu conocimiento global que encajen perfecto con el motor {engine} y el sonido solicitado) O artistas nuevos aún no propuestos.
     2. PROHIBICIÓN ABSOLUTA DE CANCIÓN CONOCIDA: La canción ('item') DEBE ser 100% nueva para el usuario (0 reproducciones históricas). Para artistas de reconexión, elige un Lado B, corte profundo de álbum o joya menos evidente — NUNCA su hit más trillado si es probable que ya lo haya escuchado.
-    3. PROHIBIDO repetir al artista semilla ({seed_artist}), proyectos paralelos/feats de la semilla, o artistas ya usados/descartados en esta sesión: {already_excluded_str}.
+    3. PROHIBIDO repetir artistas del perfil/semilla o ya usados/descartados en esta sesión: {already_excluded_str}.
     4. Asegúrate 100% de que la canción y el artista existan exactamente así en Spotify.
 
     Genera un pool de {request_pool_size} candidatos ordenados de mejor a menor encaje sonoro para que el verificador de Spotify seleccione los {rescue_slots} mejores verificados con 0 escuchas de track.
@@ -1181,7 +1275,7 @@ def get_reconnection_fallback_recommendations(
     Devuelve la salida ESTRICTAMENTE como un JSON array de objetos con las siguientes claves:
     - "artist": El nombre del artista.
     - "item": El nombre exacto de la canción de estudio inédita en Spotify.
-    - "reason": Explicación concisa en español de la conexión de arquitectura sonora con {seed_artist} (mencionando que es una reconexión / lado B inédito si aplica).
+    - "reason": Explicación concisa en español de la conexión de arquitectura sonora bajo el enfoque {engine} (mencionando que es una reconexión / lado B inédito si aplica).
     - "badge": Usa "[RECONEXIÓN]" (o "[LADO B]" si es un corte profundo de álbum).
 
     Do not output any markdown formatting like ```json or anything else. Just the raw JSON array.
@@ -1205,12 +1299,9 @@ def get_reconnection_fallback_recommendations(
         return []
 
     try:
-        text_out = response.text.strip()
-        s_idx = text_out.find('[')
-        e_idx = text_out.rfind(']')
-        if s_idx == -1 or e_idx == -1:
+        raw_items = _extract_recommendations_list(response.text)
+        if not raw_items:
             return []
-        raw_items = json.loads(text_out[s_idx:e_idx + 1])
 
         filtered = []
         seen_batch = set()
@@ -1219,7 +1310,7 @@ def get_reconnection_fallback_recommendations(
             raw_t = str(rec.get('item', '')).strip()
             if not raw_a or not raw_t:
                 continue
-            if is_seed_conflict(raw_a, seed_artist):
+            if seed_artist and is_seed_conflict(raw_a, seed_artist):
                 continue
             if is_artist_blocked(raw_a, hard_blocked_pool):
                 continue
