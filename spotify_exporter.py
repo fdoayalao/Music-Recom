@@ -490,26 +490,40 @@ def create_spotify_playlist(playlist_name, description, tracks_info, token_info=
 
 def clean_text(s):
     import re
-    s = str(s).lower().strip()
-    s = re.sub(r'\(.*?\)', '', s)
-    s = re.sub(r'\[.*?\]', '', s)
-    s = re.sub(r'-\s*(remaster(ed)?|single\s*version|live|radio\s*edit|edit|mono|stereo|bonus\s*track).*$', '', s, flags=re.IGNORECASE)
-    if s.startswith("the "): 
+    s = str(s or "").lower().strip()
+    # Limpiar paréntesis y corchetes (ej. (2014 Remaster), (feat. X), [Live])
+    s = re.sub(r'\(.*?\)', ' ', s)
+    s = re.sub(r'\[.*?\]', ' ', s)
+    # Limpiar colaboraciones explícitas tipo feat. / ft. / featuring fuera de paréntesis
+    s = re.sub(r'\b(?:feat\.?|ft\.?|featuring)\b.*$', ' ', s, flags=re.IGNORECASE)
+    # Limpiar sufijos después de guion (Remastered, Remaster, Single Version, Radio Edit, Live, etc.)
+    s = re.sub(
+        r'\s*[-–—]\s*(?:\d{4}\s*)?(?:remaster(?:ed)?(?:\s*\d{4})?|single\s*version|album\s*version|radio\s*edit|live|edit|mono|stereo|bonus\s*track|acoustic|deluxe).*$',
+        ' ',
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Limpiar palabras sueltas de remaster al final sin guion
+    s = re.sub(r'\b(?:\d{4}\s*)?remaster(?:ed)?(?:\s*\d{4})?\b', ' ', s, flags=re.IGNORECASE)
+    s = " ".join(s.split()).strip()
+    if s.startswith("the "):
         s = s[4:]
-    return "".join(c for c in s if c.isalnum() or c.isspace()).strip()
+    cleaned = "".join(c if (c.isalnum() or c.isspace()) else " " for c in s)
+    return " ".join(cleaned.split()).strip()
+
 
 def find_verified_spotify_track(sp, artist, track):
     """
-    Busca una canción en Spotify y verifica que el artista y el título
-    coincidan de verdad con la recomendación (evitando temas erróneos de otros artistas).
-    Si la canción puntual tiene ligeras discrepancias de catálogo pero el artista
-    SÍ existe en Spotify con coincidencia exacta, rescata su tema más representativo
-    para preservar el descubrimiento estético.
+    Busca una canción en Spotify y verifica estrictamente que el artista coincida
+    y que el título normalizado alcance similitud >= 0.80 (difflib.SequenceMatcher).
+    Sin 'Smart Rescue' ciego: si el track sugerido no coincide realmente, se descarta.
     """
+    import difflib
     import time
+
     norm_artist = clean_text(artist)
     norm_track = clean_text(track)
-    if not norm_artist:
+    if not norm_artist or not norm_track:
         return None
 
     def artist_matches(sp_name):
@@ -540,14 +554,16 @@ def find_verified_spotify_track(sp, artist, track):
             except Exception:
                 return None
         return None
-        
+
     queries = [
         f'{artist} {track}',
         f'artist:"{artist}" track:"{track}"',
-        f'"{artist}" "{track}"'
+        f'"{artist}" "{track}"',
     ]
-    
-    # 1. Búsqueda directa del tema sugerido
+
+    best_item = None
+    best_ratio = 0.0
+
     for q in queries:
         res = safe_search(q, limit=5)
         if not res:
@@ -557,20 +573,25 @@ def find_verified_spotify_track(sp, artist, track):
             # 1. Verificar coincidencia del artista
             if not any(artist_matches(art.get('name', '')) for art in item.get('artists', [])):
                 continue
-                
-            # 2. Verificar coincidencia del título de la canción
-            sp_track = clean_text(item.get('name', ''))
-            if norm_track and (norm_track in sp_track or sp_track in norm_track):
-                return item
-            
-    # 2. Smart Rescue: Rescate del tema representativo oficial en Spotify del artista confirmado
-    res = safe_search(f'artist:"{artist}"', limit=3)
-    if res:
-        items = res.get('tracks', {}).get('items', [])
-        for item in items:
-            if any(artist_matches(art.get('name', '')) for art in item.get('artists', [])):
-                return item
-        
+
+            # 2. Fuzzy match estricto de título >= 80% con difflib.SequenceMatcher
+            raw_sp_name = item.get('name', '')
+            sp_track = clean_text(raw_sp_name)
+            if not sp_track:
+                continue
+            ratio = difflib.SequenceMatcher(None, norm_track, sp_track).ratio()
+            # Leve preferencia por versión de estudio frente a grabaciones 'live' si empatan
+            is_live_variant = ("live" in raw_sp_name.lower()) and ("live" not in str(track).lower())
+            effective_score = ratio - (0.03 if is_live_variant else 0.0)
+            if ratio >= 0.80 and effective_score > best_ratio:
+                best_ratio = effective_score
+                best_item = item
+                if best_ratio >= 0.99:
+                    return best_item
+
+        if best_item is not None:
+            return best_item
+
     return None
 
 def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_pool=None, seed_artist=None, existing_artists=None, allow_reconnection=False, blocked_tracks=None, *args, **kwargs):
@@ -728,6 +749,7 @@ def filter_and_verify_tracks(token_info, tracks_info, target_count=10, blocked_p
         enriched['spotify_url'] = found['external_urls']['spotify']
         enriched['cover_url'] = found['album']['images'][0]['url'] if found['album']['images'] else None
         enriched['album_name'] = found['album']['name']
+        enriched['release_year'] = str(found.get('album', {}).get('release_date', '') or '')[:4]
         enriched['artist'] = primary_sp_artist
         enriched['item'] = found['name']
         

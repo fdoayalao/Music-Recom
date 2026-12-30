@@ -27,6 +27,7 @@ from spotipy.oauth2 import SpotifyOAuth
 from sqlalchemy import text
 
 from recommender import (
+    critic_rerank_recommendations,
     get_artist_variations,
     get_recommendations,
     get_reconnection_fallback_recommendations,
@@ -759,10 +760,11 @@ def api_recommend(req: RecommendRequest):
                     blocked_pool_set.add(na)
                 blocked_pool_set.update(get_artist_variations(a))
 
+        verify_target = 18 if motor == "Universal" else 10
         recs = filter_unsaved_tracks(
             token_info,
             candidates,
-            target_count=10,
+            target_count=verify_target,
             blocked_pool=blocked_pool_set,
             seed_artist=clean_seed,
             existing_artists=[],
@@ -805,6 +807,18 @@ def api_recommend(req: RecommendRequest):
             except Exception as exc:
                 print(f"Aviso en recuperación #{attempt}: {exc}")
                 break
+
+        # 3.5 Etapa 2 (Critic / Re-ranking) exclusiva del Explorador Universal cuando sobreviven > 10 tracks
+        if motor == "Universal" and len(recs) > 10:
+            recs = critic_rerank_recommendations(
+                recs,
+                sonic_blueprint=meta_out.get("sonic_blueprint"),
+                sonic_clusters=meta_out.get("sonic_clusters"),
+                seed_artist=clean_seed,
+                seed_reference=clean_seed_ref,
+                target_count=10,
+                metadata_out=meta_out,
+            )
 
         # 4. Pasada de Rescate Condicional (Tiered Fallback >= 6 meses, tope máx. 3)
         # Aplica a los 4 motores (Universal, Last.fm, RYM, Discogs), tanto en Modo Semilla como en Modo Perfil y Tendencias.

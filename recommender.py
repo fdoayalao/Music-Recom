@@ -1,4 +1,5 @@
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 import json
 import os
 import requests
@@ -6,6 +7,73 @@ import random
 from dotenv import load_dotenv
 
 load_dotenv()
+
+DEFAULT_MODELS_CASCADE = [
+    'gemini-3.8-flash',
+    'gemini-helium',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+]
+
+
+def _resolve_gemini_api_key():
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        try:
+            import streamlit as st
+            if hasattr(st, 'secrets'):
+                api_key = st.secrets.get("GEMINI_API_KEY")
+        except Exception:
+            pass
+    return api_key
+
+
+_MODEL_COOLDOWN_UNTIL = {}
+
+
+def _generate_json_with_cascade(api_key, prompt, models=None, temperature=0.55):
+    """
+    Ejecuta generate_content usando el SDK oficial google-genai con cascada de modelos,
+    timeout acotado (20s para protección contra 503/spikes en Vercel), circuit-breaker
+    corto (120s) por modelo caído, temperature explícita y salida JSON estricta.
+    Retorna (texto, modelo_usado).
+    """
+    import time as _time
+    client = genai.Client(api_key=api_key, http_options={"timeout": 20000})
+    cascade = list(models or DEFAULT_MODELS_CASCADE)
+    now = _time.time()
+    # Priorizar modelos sanos y dejar en la cola los que fallaron en los últimos 120s
+    healthy = [m for m in cascade if _MODEL_COOLDOWN_UNTIL.get(m, 0) <= now]
+    cooling = [m for m in cascade if _MODEL_COOLDOWN_UNTIL.get(m, 0) > now]
+    ordered_cascade = healthy + cooling
+
+    last_error = None
+    for model_name in ordered_cascade:
+        try:
+            cfg_kwargs = {
+                "temperature": temperature,
+                "response_mime_type": "application/json",
+            }
+            if model_name in ("gemini-3.8-flash", "gemini-helium"):
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            text_out = getattr(response, "text", None)
+            if text_out:
+                _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+                return text_out, model_name
+        except Exception as e:
+            last_error = e
+            err_s = str(e)
+            if any(code in err_s for code in ("404", "503", "504", "DEADLINE_EXCEEDED", "UNAVAILABLE", "NOT_FOUND")):
+                _MODEL_COOLDOWN_UNTIL[model_name] = _time.time() + 120
+            print(f"Aviso: Modelo '{model_name}' falló ({e}). Probando siguiente alternativa...")
+            continue
+    raise RuntimeError(f"Error comunicando con Gemini. Todos los modelos fallaron. Último error: {last_error}")
 
 def normalize_name(name):
     """Normaliza un nombre de artista para comparaciones estrictas e infalibles."""
@@ -379,41 +447,161 @@ def get_universal_seed_hybrid_pool(seed_artist, seed_tags, api_key, blocked_set,
     # Enriquecimiento con top 2 tracks reales (max_workers=4 en enrich_candidates_with_top_tracks)
     return enrich_candidates_with_top_tracks(merged, api_key, max_candidates=35, tracks_per_artist=2)
 
-def _extract_recommendations_and_blueprint(raw_text):
+
+def get_lastfm_track_similar_candidates(seed_artist, seed_track, api_key, blocked_set, limit=60):
     """
-    Extrae de forma robusta (lista_recomendaciones, sonic_blueprint) desde la respuesta JSON de Gemini,
-    soportando tanto el formato objeto {"sonic_blueprint": ..., "recommendations": [...]}
-    como el formato arreglo plano [...].
+    Consulta track.getSimilar en Last.fm exclusivamente para una canción de referencia puntual
+    (seed_reference), filtrando estrictamente contra blocked_set e is_seed_conflict.
+    Evita contaminar el pool con otras etapas de la discografía del artista semilla.
     """
+    if not seed_artist or not seed_track or not api_key:
+        return []
+
+    candidates_map = {}
+    ordered_norms = []
+    try:
+        url = (
+            f"http://ws.audioscrobbler.com/2.0/?method=track.getSimilar"
+            f"&artist={requests.utils.quote(seed_artist)}"
+            f"&track={requests.utils.quote(seed_track)}"
+            f"&api_key={api_key}&format=json&limit={limit}"
+        )
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200:
+            raw_tracks = resp.json().get('similartracks', {}).get('track', [])
+            if isinstance(raw_tracks, dict):
+                raw_tracks = [raw_tracks]
+            for trk in raw_tracks:
+                t_name = (trk.get('name') or '').strip()
+                art_field = trk.get('artist')
+                if isinstance(art_field, dict):
+                    a_name = (art_field.get('name') or '').strip()
+                else:
+                    a_name = str(art_field or '').strip()
+                if not a_name or not t_name:
+                    continue
+                if is_seed_conflict(a_name, seed_artist) or is_artist_blocked(a_name, blocked_set):
+                    continue
+                a_norm = normalize_name(a_name)
+                if not a_norm:
+                    continue
+                if a_norm not in candidates_map:
+                    candidates_map[a_norm] = {
+                        'name': a_name,
+                        'top_tracks': [t_name],
+                        'source': 'track_similar',
+                    }
+                    ordered_norms.append(a_norm)
+                else:
+                    if t_name not in candidates_map[a_norm]['top_tracks'] and len(candidates_map[a_norm]['top_tracks']) < 2:
+                        candidates_map[a_norm]['top_tracks'].append(t_name)
+    except Exception as e:
+        print(f"Aviso track.getSimilar para '{seed_artist} - {seed_track}': {e}")
+
+    return [candidates_map[n] for n in ordered_norms]
+
+
+def _extract_universal_payload(raw_text):
+    """
+    Extrae de forma robusta (lista_recomendaciones, sonic_blueprint, sonic_clusters)
+    desde la respuesta JSON de Gemini, soportando:
+    - {"sonic_blueprint": ..., "recommendations": [...]}
+    - {"sonic_clusters": [...], "recommendations": [...]}
+    - [...] (arreglo plano)
+    Incluye rescate tolerante a fallos con raw_decode si un item puntual trae una comilla sin escapar.
+    """
+    import re
     cleaned = str(raw_text or "").strip()
     if not cleaned:
-        return None, None
+        return None, None, None
+    # Quitar fences markdown si vinieran por error
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\s*```$', '', cleaned)
+
     parsed = None
     try:
         parsed = json.loads(cleaned)
     except Exception:
         obj_start, obj_end = cleaned.find('{'), cleaned.rfind('}')
-        arr_start, arr_end = cleaned.find('['), cleaned.rfind(']')
-        if obj_start != -1 and obj_end != -1 and (arr_start == -1 or obj_start < arr_start):
+        if obj_start != -1 and obj_end != -1:
             try:
                 parsed = json.loads(cleaned[obj_start:obj_end + 1])
             except Exception:
                 parsed = None
-        if parsed is None and arr_start != -1 and arr_end != -1:
-            parsed = json.loads(cleaned[arr_start:arr_end + 1])
+        if parsed is None:
+            arr_start, arr_end = cleaned.find('['), cleaned.rfind(']')
+            if arr_start != -1 and arr_end != -1:
+                try:
+                    parsed = json.loads(cleaned[arr_start:arr_end + 1])
+                except Exception:
+                    parsed = None
 
     if isinstance(parsed, dict):
         blueprint = parsed.get('sonic_blueprint')
+        clusters = parsed.get('sonic_clusters')
+        if not isinstance(clusters, list):
+            clusters = None
         recs_list = parsed.get('recommendations')
         if isinstance(recs_list, list):
-            return recs_list, blueprint
-        for v in parsed.values():
-            if isinstance(v, list):
-                return v, blueprint
-        return [], blueprint
+            return recs_list, blueprint, clusters
+        for k, v in parsed.items():
+            if k != 'sonic_clusters' and isinstance(v, list):
+                return v, blueprint, clusters
+        return [], blueprint, clusters
     if isinstance(parsed, list):
-        return parsed, None
-    return None, None
+        return parsed, None, None
+
+    # Rescate tolerante a fallos (ej. si 1 de 30 items tuvo una comilla interna sin escapar)
+    decoder = json.JSONDecoder()
+    salvaged_blueprint = None
+    salvaged_clusters = None
+    salvaged_recs = []
+
+    bp_match = re.search(r'"sonic_blueprint"\s*:\s*', cleaned)
+    if bp_match:
+        try:
+            val, _ = decoder.raw_decode(cleaned, bp_match.end())
+            if isinstance(val, str):
+                salvaged_blueprint = val
+        except Exception:
+            pass
+
+    cl_match = re.search(r'"sonic_clusters"\s*:\s*', cleaned)
+    if cl_match:
+        try:
+            val, _ = decoder.raw_decode(cleaned, cl_match.end())
+            if isinstance(val, list):
+                salvaged_clusters = val
+        except Exception:
+            pass
+
+    # Escanear objetos JSON individuales de recomendaciones ({ "artist": ..., "item": ... })
+    rec_anchor = re.search(r'"recommendations"\s*:\s*\[', cleaned)
+    scan_pos = rec_anchor.end() if rec_anchor else 0
+    while scan_pos < len(cleaned):
+        brace_idx = cleaned.find('{', scan_pos)
+        if brace_idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(cleaned, brace_idx)
+            if isinstance(obj, dict) and obj.get('artist') and obj.get('item'):
+                salvaged_recs.append(obj)
+            scan_pos = max(end_idx, brace_idx + 1)
+        except Exception:
+            scan_pos = brace_idx + 1
+
+    if salvaged_recs:
+        return salvaged_recs, salvaged_blueprint, salvaged_clusters
+    return None, salvaged_blueprint, salvaged_clusters
+
+
+def _extract_recommendations_and_blueprint(raw_text):
+    """
+    Compatibilidad: extrae (lista_recomendaciones, sonic_blueprint) desde JSON de Gemini.
+    """
+    recs, blueprint, _ = _extract_universal_payload(raw_text)
+    return recs, blueprint
 
 
 def _extract_recommendations_list(raw_text):
@@ -438,25 +626,11 @@ def _to_records(data):
     return []
 
 def get_recommendations(top_df, engine, base_type, num_recommendations=10, artistas_historicos=None, artistas_2026=None, trend_df=None, artistas_guardados=None, confirmed_hits=None, seed_artist=None, exclude_artists=None, seed_user_tracks=None, seed_reference=None, metadata_out=None, **kwargs):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        try:
-            import streamlit as st
-            if hasattr(st, 'secrets'):
-                api_key = st.secrets.get("GEMINI_API_KEY")
-        except Exception:
-            pass
+    api_key = _resolve_gemini_api_key()
     if not api_key:
         raise ValueError("No Gemini API key found. Please add GEMINI_API_KEY to your .env file or Secrets.")
         
-    genai.configure(api_key=api_key)
-    models_to_try = [
-        'gemini-3.5-flash-lite',
-        'gemini-flash-latest',
-        'gemini-3.8-flash',
-        'gemini-flash-lite-latest',
-        'gemini-3.1-flash-lite'
-    ]
+    models_to_try = list(DEFAULT_MODELS_CASCADE)
 
     def format_df_to_string(df, type_of_base):
         records = _to_records(df)
@@ -573,9 +747,9 @@ def get_recommendations(top_df, engine, base_type, num_recommendations=10, artis
 - Referencia de Etiquetas Generales: {tags_txt}
 - Canciones Populares de Referencia: {top_tracks_txt}
 {peers_line}"""
+        ref_clause = f' (anclado en "{seed_reference}")' if seed_reference else ''
         user_profile = f"""
-{grounding_block}
-MISIÓN DEL EXPLORADOR: El usuario desea descubrir artistas y canciones que compartan la verdadera arquitectura sonora, producción de estudio, armonía, arreglos, groove y atmósfera tímbrica de {seed_artist}.
+MISIÓN DEL EXPLORADOR: El usuario desea descubrir artistas y canciones que compartan la verdadera arquitectura sonora, producción de estudio, armonía, arreglos, groove y atmósfera tímbrica de {seed_artist}{ref_clause}.
 REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomendados (0 reproducciones en su historia).
 """
         # Los candidatos crudos de co-escucha de Last.fm SOLO se consultan para el motor "Last.fm".
@@ -680,31 +854,66 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         else: # Universal / Explorador Universal
             universal_pool_block = ""
             if lastfm_api_key:
-                hybrid_cands = get_universal_seed_hybrid_pool(
-                    seed_artist,
-                    seed_profile.get('tags', []),
-                    lastfm_api_key,
-                    blocked_pool,
-                    target_size=38
-                )
-                if hybrid_cands:
-                    pool_lines = []
-                    for hc in hybrid_cands:
-                        t_list = hc.get('top_tracks', [])
-                        tracks_fmt = ", ".join(t_list) if t_list else "Track oficial de estudio"
-                        pool_lines.append(f"- {hc['name']} | Tracks canónicos: [{tracks_fmt}]")
-                    universal_pool_block = (
-                        "\n[POOL DE CANDIDATOS REALES PRE-VERIFICADOS (0 REPRODUCCIONES)]:\n"
-                        + "\n".join(pool_lines)
-                        + "\n\nREGLA DE SELECCIÓN 70/30 CON POOL PRE-VERIFICADO:\n"
-                        "Tienes una lista de candidatos reales con 0 reproducciones y sus canciones en catálogo. "
-                        "Evalúalos estrictamente bajo las 3 dimensiones de Arquitectura Sonora, usando las canciones favoritas "
-                        "del usuario de la semilla (seed_user_tracks) como brújula exacta. DESCARTA sin piedad cualquier candidato "
-                        "del pool que esté ahí solo por idioma, país o época pero no comparta la producción, armonía o groove. "
-                        "Selecciona preferentemente de ese pool usando sus tracks verificados (puedes proponer otro track de estudio "
-                        "exacto del mismo artista si encaja mejor con la era). Si menos de 10 candidatos del pool cumplen el estándar "
-                        "sonoro exacto, completa los espacios faltantes con tu propio criterio global.\n"
+                if seed_reference:
+                    # Aislamiento estricto del pool cuando existe disco/canción de referencia:
+                    # NO consultar artist.getsimilar ni tag.gettopartists del artista general.
+                    track_sim_cands = get_lastfm_track_similar_candidates(
+                        seed_artist,
+                        seed_reference,
+                        lastfm_api_key,
+                        blocked_pool,
+                        limit=60,
                     )
+                    if len(track_sim_cands) >= 8:
+                        pool_lines = []
+                        for tc in track_sim_cands[:35]:
+                            t_list = tc.get('top_tracks', [])
+                            tracks_fmt = ", ".join(t_list) if t_list else "Track oficial de estudio"
+                            pool_lines.append(f"- {tc['name']} | Tracks canónicos: [{tracks_fmt}]")
+                        universal_pool_block = (
+                            f"\n[POOL DE CANDIDATOS REALES PRE-VERIFICADOS POR TRACK SIMILAR A \"{seed_reference}\" (0 REPRODUCCIONES)]:\n"
+                            + "\n".join(pool_lines)
+                            + "\n\nREGLA DE SELECCIÓN CON POOL AISLADO DE REFERENCIA:\n"
+                            f"Tienes candidatos reales derivados exclusivamente de la similitud de track con \"{seed_reference}\" (0 reproducciones). "
+                            "Evalúalos estrictamente bajo las 3 dimensiones de Arquitectura Sonora y el [ANCLA DE PRODUCCIÓN PRIORITARIA]. "
+                            "DESCARTA sin piedad cualquier candidato que no comparta la producción, arreglos, armonía o groove exactos de "
+                            f"\"{seed_reference}\". Completa los espacios faltantes hasta 30 con tu propio criterio global de estudio.\n"
+                        )
+                        if isinstance(metadata_out, dict):
+                            metadata_out['pool_strategy'] = f'track.getSimilar ({len(track_sim_cands)} válidos)'
+                    else:
+                        # Menos de 8 candidatos válidos (ej. álbum completo o tema de nicho): omitir pool de Last.fm
+                        universal_pool_block = ""
+                        if isinstance(metadata_out, dict):
+                            metadata_out['pool_strategy'] = f'omitted (track.getSimilar devolvió {len(track_sim_cands)} < 8; guiado por ancla + blueprint)'
+                else:
+                    hybrid_cands = get_universal_seed_hybrid_pool(
+                        seed_artist,
+                        seed_profile.get('tags', []),
+                        lastfm_api_key,
+                        blocked_pool,
+                        target_size=38
+                    )
+                    if isinstance(metadata_out, dict):
+                        metadata_out['pool_strategy'] = f'hybrid ({len(hybrid_cands)} válidos)'
+                    if hybrid_cands:
+                        pool_lines = []
+                        for hc in hybrid_cands:
+                            t_list = hc.get('top_tracks', [])
+                            tracks_fmt = ", ".join(t_list) if t_list else "Track oficial de estudio"
+                            pool_lines.append(f"- {hc['name']} | Tracks canónicos: [{tracks_fmt}]")
+                        universal_pool_block = (
+                            "\n[POOL DE CANDIDATOS REALES PRE-VERIFICADOS (0 REPRODUCCIONES)]:\n"
+                            + "\n".join(pool_lines)
+                            + "\n\nREGLA DE SELECCIÓN 70/30 CON POOL PRE-VERIFICADO:\n"
+                            "Tienes una lista de candidatos reales con 0 reproducciones y sus canciones en catálogo. "
+                            "Evalúalos estrictamente bajo las 3 dimensiones de Arquitectura Sonora, usando las canciones favoritas "
+                            "del usuario de la semilla (seed_user_tracks) como brújula exacta. DESCARTA sin piedad cualquier candidato "
+                            "del pool que esté ahí solo por idioma, país o época pero no comparta la producción, armonía o groove. "
+                            "Selecciona preferentemente de ese pool usando sus tracks verificados (puedes proponer otro track de estudio "
+                            "exacto del mismo artista si encaja mejor con la era). Si menos de 10 candidatos del pool cumplen el estándar "
+                            "sonoro exacto, completa los espacios faltantes con tu propio criterio global.\n"
+                        )
 
             persona = f"""
             Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo de Estudio.
@@ -747,15 +956,20 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
         seed_artists = []
         trend_records = _to_records(trend_df)
         top_records = _to_records(top_df)
-        if trend_records:
-            seed_artists = list(dict.fromkeys(r['artist_name'] for r in trend_records if r.get('artist_name')))
-        elif top_records:
-            seed_artists = list(dict.fromkeys(r['artist_name'] for r in top_records if r.get('artist_name')))
+        trend_names = list(dict.fromkeys(r['artist_name'] for r in trend_records if r.get('artist_name')))
+        top_names = list(dict.fromkeys(r['artist_name'] for r in top_records if r.get('artist_name')))
+        if engine == "Universal" and trend_names and top_names:
+            # Mezcla balanceada (tendencia reciente + gusto histórico) para cubrir los 3 clústeres sonoros
+            seed_artists = list(dict.fromkeys(trend_names[:4] + top_names[:4]))
+        elif trend_names:
+            seed_artists = trend_names
+        elif top_names:
+            seed_artists = top_names
 
         multi_seed_candidates = []
         if lastfm_api_key and seed_artists:
-            raw_multi = get_lastfm_multi_seed_candidates(seed_artists, lastfm_api_key, blocked_pool, limit=35)
-            multi_seed_candidates = enrich_candidates_with_top_tracks(raw_multi, lastfm_api_key, max_candidates=25, tracks_per_artist=2)
+            raw_multi = get_lastfm_multi_seed_candidates(seed_artists, lastfm_api_key, blocked_pool, limit=40)
+            multi_seed_candidates = enrich_candidates_with_top_tracks(raw_multi, lastfm_api_key, max_candidates=30, tracks_per_artist=2)
 
         multi_candidate_lines = []
         for c in multi_seed_candidates:
@@ -823,18 +1037,25 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
             default_badge = "[LADO B / CRÉDITOS]"
             
         else: # Universal / Explorador Universal Histórico
-            cands_section = f"\nCATÁLOGO DE PUENTES SONOROS DETECTADOS CON 0 REPRODUCCIONES:\n{rag_multi_str}\n(Selecciona prioritariamente de esta lista para garantizar novedad absoluta y existencia de catálogo).\n" if rag_multi_str != "Ninguno" else ""
+            cands_section = (
+                f"\nCATÁLOGO DE PUENTES SONOROS PRE-VERIFICADOS CON 0 REPRODUCCIONES ({len(multi_seed_candidates)} artistas inéditos garantizados):\n"
+                f"{rag_multi_str}\n"
+                "(ESTRATEGIA 70/30 OBLIGATORIA: Selecciona al menos 15–20 candidatos directamente de este catálogo pre-verificado ubicando cada uno en el clúster A, B o C al que pertenezca —son artistas con 0 reproducciones comprobadas y canciones reales en catálogo— y completa hasta 30 con joyas profundas/de culto de escenas independientes, evitando nombres obvios del canon que un melómano con >15.000 artistas ya escuchó).\n"
+            ) if rag_multi_str != "Ninguno" else ""
             persona = f"""
             Rol: Eres un Explorador Musical Maestro y Productor Ejecutivo.
-            Enfoque: EXPLORACIÓN UNIVERSAL Y SÍNTESIS HOLÍSTICA.
-            Analizas tanto el gusto fundamental histórico como la obsesión reciente del usuario para encontrar joyas musicales que expandan sus horizontes estéticos.
+            Enfoque: EXPLORACIÓN UNIVERSAL POR CLÚSTERES SONOROS DEFINIDOS (cero "efecto licuadora").
+            Analizas el Top N histórico, el Vector de Obsesión Reciente y los hits adoptados del usuario para detectar EXACTAMENTE 3 CLÚSTERES SONOROS DISTINTOS (A, B y C) antes de recomendar.
             {cands_section}
-            REGLA DE PUREZA: El usuario es un melómano con miles de artistas escuchados. Tienes ESTRICTAMENTE PROHIBIDO recomendar artistas que aparezcan en su perfil o que sean evidentes del mainstream.
+            REGLA DE CLUSTERING ANTI-LICUADORA:
+            - En lugar de promediar todos los géneros del usuario en recomendaciones tibias o genéricas, segmenta su identidad musical en 3 territorios estéticos nítidos y diferenciados (clústeres A, B y C), cada uno con su propia ficha técnica de instrumentación, groove, producción y atmósfera.
+            - Distribuye los 30 candidatos equitativamente entre los 3 clústeres (~10 candidatos para "A", ~10 para "B" y ~10 para "C") para que cada canción tenga filo, carácter y coherencia de estudio real.
+            REGLA DE PUREZA Y PROFUNDIDAD (>15.000 ARTISTAS ESCUCHADOS): El usuario es un melómano con más de 15.000 artistas en su historial. Tienes ESTRICTAMENTE PROHIBIDO recomendar artistas presentes en su perfil o referentes evidentes del mainstream/indie masivo; apóyate fuertemente en el catálogo pre-verificado con 0 reproducciones y en proyectos profundos o de culto.
             {grace_rule_profile}
-            REGLA DE REASON: Justifica con precisión analítica por qué conecta con su perfil y obsesión reciente.
-            REGLA DE SPOTIFY: Asegúrate 100% que la canción exista en el catálogo de Spotify.
+            REGLA DE REASON: Justifica con precisión analítica a qué clúster pertenece y qué elementos concretos de producción, arreglos, armonía o groove lo conectan con el perfil y la obsesión reciente del usuario.
+            REGLA DE SPOTIFY: Asegúrate 100% que la canción exista en el catálogo oficial de Spotify.
             """
-            reason_example = "Afinidad Sonora: Conecta tus gustos históricos con tu obsesión reciente mediante [motivo analítico]."
+            reason_example = "Clúster [A/B/C]: Conecta tu gusto histórico con tu obsesión reciente mediante [producción/instrumentación/groove]."
             default_badge = "[EXPLORADOR UNIVERSAL]"
 
     if seed_artist:
@@ -853,7 +1074,7 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
     """
         profile_header = "Mis preferencias y obsesiones actuales son:"
 
-    if engine == "Universal":
+    if engine == "Universal" and seed_artist:
         output_schema_block = f"""
     Devuelve la salida ESTRICTAMENTE como un objeto JSON con exactamente estas dos claves (llena primero "sonic_blueprint" para fijar la arquitectura de estudio antes de elegir los temas):
     {{
@@ -868,6 +1089,41 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
       ]
     }}
 
+    Do not output any markdown formatting like ```json or anything else. Just the raw JSON object.
+    """
+    elif engine == "Universal" and not seed_artist:
+        output_schema_block = f"""
+    Devuelve la salida ESTRICTAMENTE como un objeto JSON con exactamente estas dos claves (define primero los 3 clústeres sonoros distintos A, B y C antes de elegir los 30 temas repartidos ~10 por clúster):
+    {{
+      "sonic_clusters": [
+        {{
+          "cluster_id": "A",
+          "name": "Nombre editorial preciso del clúster A",
+          "blueprint": "Instrumentación, armonía, groove, producción y atmósfera exacta del clúster A..."
+        }},
+        {{
+          "cluster_id": "B",
+          "name": "Nombre editorial preciso del clúster B",
+          "blueprint": "Instrumentación, armonía, groove, producción y atmósfera exacta del clúster B..."
+        }},
+        {{
+          "cluster_id": "C",
+          "name": "Nombre editorial preciso del clúster C",
+          "blueprint": "Instrumentación, armonía, groove, producción y atmósfera exacta del clúster C..."
+        }}
+      ],
+      "recommendations": [
+        {{
+          "artist": "El nombre del artista.",
+          "item": "El nombre de la canción.",
+          "cluster_id": "A",
+          "reason": "Una explicación detallada en español basada en tu rol. Ejemplo: {reason_example}",
+          "badge": "{default_badge}"
+        }}
+      ]
+    }}
+
+    Asegúrate de distribuir los 30 candidatos equitativamente entre los clústeres A (~10), B (~10) y C (~10), asignando exactamente "A", "B" o "C" en "cluster_id" a cada canción.
     Do not output any markdown formatting like ```json or anything else. Just the raw JSON object.
     """
     else:
@@ -894,31 +1150,29 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
     {output_schema_block}
     """
     
-    response = None
-    last_error = None
-    
-    for model_name in models_to_try:
-        try:
-            model = genai.GenerativeModel(
-                model_name,
-                generation_config=genai.GenerationConfig(response_mime_type="application/json")
-            )
-            response = model.generate_content(prompt)
-            if response and response.text:
-                break
-        except Exception as e:
-            last_error = e
-            print(f"Aviso: Modelo '{model_name}' falló ({e}). Probando siguiente alternativa...")
-            continue
-            
-    if not response or not response.text:
-        raise RuntimeError(f"Error comunicando con Gemini. Todos los modelos fallaron. Último error: {last_error}")
+    response_text, used_model = _generate_json_with_cascade(
+        api_key=api_key,
+        prompt=prompt,
+        models=models_to_try,
+        temperature=0.55,
+    )
         
     try:
-        text = response.text.strip()
-        data, blueprint = _extract_recommendations_and_blueprint(text)
-        if isinstance(metadata_out, dict) and blueprint:
-            metadata_out['sonic_blueprint'] = blueprint
+        text = response_text.strip()
+        data, blueprint, clusters = _extract_universal_payload(text)
+        if isinstance(metadata_out, dict):
+            metadata_out['model_used'] = used_model
+            if clusters:
+                metadata_out['sonic_clusters'] = clusters
+                if not blueprint:
+                    cluster_summaries = [
+                        f"[{c.get('cluster_id', '?')}] {c.get('name', 'Clúster')}: {c.get('blueprint', '')}"
+                        for c in clusters if isinstance(c, dict)
+                    ]
+                    if cluster_summaries:
+                        blueprint = " | ".join(cluster_summaries)
+            if blueprint:
+                metadata_out['sonic_blueprint'] = blueprint
         
         if data is not None:
             # FILTRO DURO EN PYTHON: Excluye todo lo escuchado en la historia y en el diario
@@ -955,6 +1209,12 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
                     already_taken = [str(r.get('artist', '')).strip() for r in filtered_data if r.get('artist')]
                     avoid_topup = list(dict.fromkeys(rejected_in_pass1[:40] + already_taken[:20] + exclude_list_clean[-30:]))
                     avoid_str = ", ".join(avoid_topup) if avoid_topup else "los más evidentes de la escena"
+                    cluster_extra_field = ""
+                    cluster_context = ""
+                    if engine == "Universal" and not seed_artist and clusters:
+                        cluster_context = "\nClústeres sonoros activos (distribuye equitativamente entre A, B y C):\n" + json.dumps(clusters, ensure_ascii=False)
+                        cluster_extra_field = '\n                    - "cluster_id": "A", "B" o "C" según el clúster correspondiente.'
+
                     top_up_prompt = f"""
                     {persona}
                     
@@ -962,6 +1222,7 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
                     El usuario es un melómano con más de 15.000 artistas en su historial.
                     PROHIBIDO REPETIR cualquiera de estos artistas que el usuario YA ESCUCHÓ o que ya fueron seleccionados:
                     {avoid_str}
+                    {cluster_context}
                     
                     Genera 30 recomendaciones adicionales de artistas COMPLETAMENTE DISTINTOS —más profundos, de escenas independientes, sellos de nicho, discos de culto o proyectos emergentes— que mantengan SIEMPRE intacta la arquitectura sonora, producción y arreglos solicitados (sin caer en estereotipos superficiales o clichés mal aplicados).
                     
@@ -970,38 +1231,35 @@ REGLA INFALIBLE: El usuario NUNCA debe haber escuchado a estos artistas recomend
                     
                     Devuelve la salida ESTRICTAMENTE como un JSON array de objetos con las mismas claves:
                     - "artist": El nombre del artista.
-                    - "item": El nombre de la canción oficial de estudio en Spotify.
+                    - "item": El nombre de la canción oficial de estudio en Spotify.{cluster_extra_field}
                     - "reason": Explicación detallada.
                     - "badge": "{default_badge}"
                     """
-                    for m_name in models_to_try:
-                        try:
-                            m_obj = genai.GenerativeModel(
-                                m_name,
-                                generation_config=genai.GenerationConfig(response_mime_type="application/json")
-                            )
-                            r2 = m_obj.generate_content(top_up_prompt)
-                            if r2 and r2.text:
-                                d2 = _extract_recommendations_list(r2.text)
-                                if d2:
-                                    for rec2 in d2:
-                                        raw_a2 = str(rec2.get('artist', '')).strip()
-                                        if not raw_a2:
-                                            continue
-                                        if seed_artist and is_seed_conflict(raw_a2, seed_artist):
-                                            continue
-                                        if is_artist_blocked(raw_a2, blocked_pool):
-                                            continue
-                                        a_norm = normalize_name(raw_a2)
-                                        if a_norm in seen_artists_in_batch:
-                                            continue
-                                        filtered_data.append(rec2)
-                                        seen_artists_in_batch.add(a_norm)
-                                        if len(filtered_data) >= 30:
-                                            break
-                                break
-                        except Exception:
-                            continue
+                    topup_models = [used_model] + [m for m in models_to_try if m != used_model] if used_model else models_to_try
+                    r2_text, _ = _generate_json_with_cascade(
+                        api_key=api_key,
+                        prompt=top_up_prompt,
+                        models=topup_models,
+                        temperature=0.55,
+                    )
+                    if r2_text:
+                        d2 = _extract_recommendations_list(r2_text)
+                        if d2:
+                            for rec2 in d2:
+                                raw_a2 = str(rec2.get('artist', '')).strip()
+                                if not raw_a2:
+                                    continue
+                                if seed_artist and is_seed_conflict(raw_a2, seed_artist):
+                                    continue
+                                if is_artist_blocked(raw_a2, blocked_pool):
+                                    continue
+                                a_norm = normalize_name(raw_a2)
+                                if a_norm in seen_artists_in_batch:
+                                    continue
+                                filtered_data.append(rec2)
+                                seen_artists_in_batch.add(a_norm)
+                                if len(filtered_data) >= 30:
+                                    break
                 except Exception as ex:
                     print(f"Top-up aviso: {ex}")
                     
@@ -1055,25 +1313,11 @@ def get_reconnection_fallback_recommendations(
 
     rescue_slots = max(1, min(int(needed_count or 1), 3))
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        try:
-            import streamlit as st
-            if hasattr(st, 'secrets'):
-                api_key = st.secrets.get("GEMINI_API_KEY")
-        except Exception:
-            pass
+    api_key = _resolve_gemini_api_key()
     if not api_key:
         return []
 
-    genai.configure(api_key=api_key)
-    models_to_try = [
-        'gemini-3.5-flash-lite',
-        'gemini-flash-latest',
-        'gemini-3.8-flash',
-        'gemini-flash-lite-latest',
-        'gemini-3.1-flash-lite'
-    ]
+    models_to_try = list(DEFAULT_MODELS_CASCADE)
 
     # 1. Normalizar hard_blocked_pool (últimos 180 días + saved_recommendations + semilla/perfil + vistos)
     hard_blocked_pool = set()
@@ -1281,25 +1525,22 @@ def get_reconnection_fallback_recommendations(
     Do not output any markdown formatting like ```json or anything else. Just the raw JSON array.
     """
 
-    response = None
-    for model_name in models_to_try:
-        try:
-            model = genai.GenerativeModel(
-                model_name,
-                generation_config=genai.GenerationConfig(response_mime_type="application/json")
-            )
-            response = model.generate_content(prompt)
-            if response and response.text:
-                break
-        except Exception as e:
-            print(f"Aviso rescate modelo '{model_name}': {e}")
-            continue
+    try:
+        response_text, _ = _generate_json_with_cascade(
+            api_key=api_key,
+            prompt=prompt,
+            models=models_to_try,
+            temperature=0.55,
+        )
+    except Exception as e:
+        print(f"Aviso rescate todos los modelos fallaron: {e}")
+        return []
 
-    if not response or not response.text:
+    if not response_text:
         return []
 
     try:
-        raw_items = _extract_recommendations_list(response.text)
+        raw_items = _extract_recommendations_list(response_text)
         if not raw_items:
             return []
 
@@ -1335,3 +1576,151 @@ def get_reconnection_fallback_recommendations(
     except Exception as e:
         print(f"Error procesando rescate de reconexión: {e}")
         return []
+
+
+def critic_rerank_recommendations(
+    verified_tracks,
+    sonic_blueprint=None,
+    sonic_clusters=None,
+    seed_artist=None,
+    seed_reference=None,
+    target_count=10,
+    metadata_out=None,
+):
+    """
+    Etapa 2 (Critic / Re-ranking) exclusiva del Explorador Universal.
+    Si sobreviven > target_count (11-18) tracks verificados en Spotify, ejecuta una única
+    micro-llamada con temperature=0.2 y JSON estricto para elegir los 10 mejores que claven
+    la producción, época, instrumentación y groove del sonic_blueprint / sonic_clusters.
+    Si sobreviven <= target_count, omite la llamada para ahorrar latencia.
+    """
+    if not verified_tracks or len(verified_tracks) <= target_count:
+        if isinstance(metadata_out, dict):
+            metadata_out['critic_used'] = False
+            metadata_out['critic_discarded'] = []
+        return list(verified_tracks or [])
+
+    api_key = _resolve_gemini_api_key()
+    if not api_key:
+        return list(verified_tracks[:target_count])
+
+    numbered_items = []
+    for idx, t in enumerate(verified_tracks, start=1):
+        entry = {
+            "id": idx,
+            "artist": t.get("artist", ""),
+            "track": t.get("item", ""),
+            "album": t.get("album_name", ""),
+            "release_year": t.get("release_year", ""),
+            "reason": t.get("reason", ""),
+        }
+        if t.get("cluster_id"):
+            entry["cluster_id"] = t.get("cluster_id")
+        numbered_items.append(entry)
+
+    is_profile_clusters = bool(sonic_clusters) and not seed_artist
+    if is_profile_clusters:
+        context_section = (
+            "[CLÚSTERES SONOROS DETECTADOS DEL PERFIL]\n"
+            + json.dumps(sonic_clusters, ensure_ascii=False, indent=2)
+        )
+        balance_rule = (
+            f"Mantén un balance equilibrado entre los 3 clústeres (~3 a 4 tracks por cada clúster A, B y C) "
+            f"para sumar exactamente {target_count} canciones."
+        )
+    else:
+        seed_line = f"Artista Semilla: {seed_artist}" if seed_artist else "Modo: Explorador Universal"
+        ref_line = f"\nReferencia Exacta (Ancla): {seed_reference}" if seed_reference else ""
+        bp_line = f"\n[SONIC BLUEPRINT DE REFERENCIA]\n{sonic_blueprint}" if sonic_blueprint else ""
+        context_section = f"{seed_line}{ref_line}{bp_line}"
+        balance_rule = (
+            f"Selecciona exactamente los {target_count} mejores tracks que claven con mayor fineza la producción, "
+            "instrumentación, arreglos, época y groove del sonic_blueprint, descartando cualquier relleno genérico o desvío estilístico."
+        )
+
+    critic_prompt = f"""
+    Rol: Eres un Productor Ejecutivo y Crítico de Estudio realizando la etapa final de Critic / Re-ranking.
+    Recibes {len(numbered_items)} canciones ya verificadas en Spotify con 0 reproducciones históricas del usuario.
+
+    {context_section}
+
+    [CANDIDATOS VERIFICADOS EN SPOTIFY]:
+    {json.dumps(numbered_items, ensure_ascii=False, indent=2)}
+
+    INSTRUCCIÓN ESTRICTA DEL CRITIC:
+    - {balance_rule}
+    - Prioriza coherencia de producción real (timbre, arreglos, armonía, groove y año/estética de grabación).
+    - Descarta sin piedad cualquier candidato genérico, sobre-explicado pero flojo musicalmente o que se desvíe del blueprint.
+    - Ordena "selected_ids" de mayor a menor encaje sonoro (exactamente {target_count} IDs enteros únicos entre 1 y {len(numbered_items)}).
+
+    Devuelve ESTRICTAMENTE este objeto JSON (sin markdown ni texto adicional):
+    {{
+      "selected_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    }}
+    """
+
+    try:
+        preferred = metadata_out.get("model_used") if isinstance(metadata_out, dict) else None
+        critic_models = (
+            [preferred] + [m for m in DEFAULT_MODELS_CASCADE if m != preferred]
+            if preferred
+            else DEFAULT_MODELS_CASCADE
+        )
+        raw_resp, critic_model = _generate_json_with_cascade(
+            api_key=api_key,
+            prompt=critic_prompt,
+            models=critic_models,
+            temperature=0.2,
+        )
+        parsed = json.loads(raw_resp.strip())
+        raw_ids = parsed.get("selected_ids", []) if isinstance(parsed, dict) else []
+
+        chosen_indices = []
+        seen_idx = set()
+        for item_id in raw_ids:
+            try:
+                num = int(item_id)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= num <= len(verified_tracks) and num not in seen_idx:
+                seen_idx.add(num)
+                chosen_indices.append(num)
+                if len(chosen_indices) >= target_count:
+                    break
+
+        # Relleno seguro si el JSON trajo menos de target_count IDs válidos
+        if len(chosen_indices) < target_count:
+            for idx in range(1, len(verified_tracks) + 1):
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    chosen_indices.append(idx)
+                    if len(chosen_indices) >= target_count:
+                        break
+
+        selected = [verified_tracks[i - 1] for i in chosen_indices]
+        discarded = [
+            verified_tracks[i - 1]
+            for i in range(1, len(verified_tracks) + 1)
+            if i not in seen_idx
+        ]
+
+        if isinstance(metadata_out, dict):
+            metadata_out['critic_used'] = True
+            metadata_out['critic_model'] = critic_model
+            metadata_out['critic_input_count'] = len(verified_tracks)
+            metadata_out['critic_discarded'] = [
+                {
+                    "artist": d.get("artist", ""),
+                    "item": d.get("item", ""),
+                    "release_year": d.get("release_year", ""),
+                    "cluster_id": d.get("cluster_id"),
+                }
+                for d in discarded
+            ]
+        return selected
+    except Exception as exc:
+        print(f"Aviso Critic/Re-ranking (usando top {target_count} directo): {exc}")
+        if isinstance(metadata_out, dict):
+            metadata_out['critic_used'] = False
+            metadata_out['critic_error'] = str(exc)
+        return list(verified_tracks[:target_count])
